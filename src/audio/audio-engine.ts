@@ -2,18 +2,16 @@ import type { Instrument } from "../domain/instrument";
 import type { AnalysisFrame, AnalysisTarget } from "./frame-protocol";
 import type { VersionInfo } from "../pwa/version";
 
-const DEFAULT_YIN_MIN_HZ = 55;
-const DEFAULT_YIN_MAX_HZ = 1400;
+const DEFAULT_MIN_HZ = 55;
+const DEFAULT_MAX_HZ = 1600;
 
-// Convert the instrument's configured frequency range into YIN search bounds.
-// Lower the floor only when the instrument needs it (e.g. bass E1 ≈ 41 Hz);
-// instruments whose low end is at/above the default keep the tested 55 Hz floor
-// so their detection behaviour is unchanged. The upper bound stays wide —
-// target-aware correction narrows the real search.
+// Convert the instrument's configured frequency range into pitch search bounds.
+// Lower the floor only when the instrument needs it (e.g. bass E1 ~ 41 Hz);
+// guitar keeps the 55 Hz floor cleanly above 50 Hz mains hum.
 function rangeToBounds(rangeHz?: [number, number]): { minHz: number; maxHz: number } {
-  if (!rangeHz) return { minHz: DEFAULT_YIN_MIN_HZ, maxHz: DEFAULT_YIN_MAX_HZ };
-  const minHz = rangeHz[0] < DEFAULT_YIN_MIN_HZ ? Math.max(20, rangeHz[0] * 0.8) : DEFAULT_YIN_MIN_HZ;
-  return { minHz, maxHz: DEFAULT_YIN_MAX_HZ };
+  if (!rangeHz) return { minHz: DEFAULT_MIN_HZ, maxHz: DEFAULT_MAX_HZ };
+  const minHz = rangeHz[0] < DEFAULT_MIN_HZ ? Math.max(25, rangeHz[0] * 0.8) : DEFAULT_MIN_HZ;
+  return { minHz, maxHz: DEFAULT_MAX_HZ };
 }
 
 type FrameListener = (frame: AnalysisFrame) => void;

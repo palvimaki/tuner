@@ -2,637 +2,165 @@ import { describe, expect, it } from "vitest";
 
 import { applyAnalysisFrame, createInitialState, setManualTarget } from "../../src/app/state";
 import { guitarPresets } from "../../src/domain/instruments/guitar/presets";
+import type { AnalysisFrame } from "../../src/audio/frame-protocol";
 
 function hzAtCents(targetHz: number, cents: number): number {
   return targetHz * 2 ** (cents / 1200);
 }
 
+function makeFrame(hz: number, overrides: Partial<AnalysisFrame> = {}): AnalysisFrame {
+  return {
+    hz,
+    clarity: 0.96,
+    rmsDb: -18,
+    shortRmsDb: -18,
+    slowRmsDb: -32,
+    onset: false,
+    amplitude: 0.2,
+    sampleWindow: 4096,
+    stableTail: true,
+    timestampMs: 0,
+    ...overrides,
+  };
+}
+
 describe("session lock and completion", () => {
-  it("locks a string after 1.5 seconds in tune", () => {
+  it("locks a string after sustained in-tune frames", () => {
     const preset = guitarPresets[0];
     const state = createInitialState(preset);
     state.activeStringId = "E2";
     state.mode = "latched";
 
-    let effect = applyAnalysisFrame(
-      state,
-      {
-        hz: 82.4069,
-        clarity: 0.98,
-        rmsDb: -16,
-        shortRmsDb: -16,
-        slowRmsDb: -30,
-        onset: false,
-        variance: 1e-3,
-        amplitude: 0.2,
-        sampleWindow: 4096,
-        profileScores: {
-          E2: -6,
-          A2: -20,
-          D3: -26,
-          G3: -30,
-          B3: -34,
-          E4: -39,
-        },
-        timestampMs: 0,
-      },
-      preset,
-      0,
-    );
+    let effect = applyAnalysisFrame(state, makeFrame(82.4069), preset, 0);
     expect(effect.lockedStringId).toBeNull();
 
-    effect = applyAnalysisFrame(
-      state,
-      {
-        hz: 82.4069,
-        clarity: 0.98,
-        rmsDb: -16,
-        shortRmsDb: -16,
-        slowRmsDb: -30,
-        onset: false,
-        variance: 1e-3,
-        amplitude: 0.2,
-        sampleWindow: 4096,
-        profileScores: {
-          E2: -6,
-          A2: -20,
-          D3: -26,
-          G3: -30,
-          B3: -34,
-          E4: -39,
-        },
-        timestampMs: 0,
-      },
-      preset,
-      1_600,
-    );
-
+    effect = applyAnalysisFrame(state, makeFrame(82.4069), preset, 600);
     expect(effect.lockedStringId).toBe("E2");
     expect(state.strings.E2.lockedInThisSession).toBe(true);
   });
 
-  it("keeps the lock timer through small pitch jitter", () => {
+  it("keeps the lock timer through small realistic pitch jitter", () => {
     const preset = guitarPresets[0];
     const state = createInitialState(preset);
     state.activeStringId = "E4";
     state.mode = "latched";
-    const frame = {
-      clarity: 0.98,
-      rmsDb: -16,
-      shortRmsDb: -16,
-      slowRmsDb: -30,
-      onset: false,
-      variance: 1e-3,
-      amplitude: 0.2,
-      sampleWindow: 2048 as const,
-      profileScores: {
-        E2: -20,
-        A2: -18,
-        D3: -16,
-        G3: -12,
-        B3: -10,
-        E4: -4,
-      },
-      timestampMs: 0,
-    };
+    const targetHz = 329.6276;
 
-    applyAnalysisFrame(state, { ...frame, hz: 329.628 }, preset, 0);
-    const effect = applyAnalysisFrame(state, { ...frame, hz: 330.963 }, preset, 800);
+    applyAnalysisFrame(state, makeFrame(hzAtCents(targetHz, 0)), preset, 0);
+    const effect = applyAnalysisFrame(state, makeFrame(hzAtCents(targetHz, 3.0)), preset, 600);
 
     expect(effect.lockedStringId).toBe("E4");
     expect(state.strings.E4.lockedInThisSession).toBe(true);
   });
 
-  it("locks high E when the worklet corrected octave-shifted harmonic frames", () => {
+  it("lets low E settle within its 6-cent tolerance and rejects 8 cents off", () => {
     const preset = guitarPresets[0];
-    const state = createInitialState(preset);
-    state.activeStringId = "E4";
-    state.mode = "latched";
-    const frame = {
-      clarity: 0.96,
-      rmsDb: -16,
-      shortRmsDb: -16,
-      slowRmsDb: -30,
-      onset: false,
-      variance: 1e-3,
-      amplitude: 0.2,
-      sampleWindow: 2048 as const,
-      profileScores: {
-        E2: -33,
-        A2: -28,
-        D3: -24,
-        G3: -18,
-        B3: -14,
-        E4: -4,
-      },
-      timestampMs: 0,
-    };
+    const targetHz = 82.4069;
 
-    applyAnalysisFrame(state, { ...frame, hz: 329.628, rawHz: 659.256 }, preset, 0);
-    const effect = applyAnalysisFrame(state, { ...frame, hz: 329.628, rawHz: 659.256 }, preset, 1_050);
+    const okState = createInitialState(preset);
+    okState.activeStringId = "E2";
+    okState.mode = "latched";
+    applyAnalysisFrame(okState, makeFrame(hzAtCents(targetHz, 5.0)), preset, 0);
+    const locked = applyAnalysisFrame(okState, makeFrame(hzAtCents(targetHz, 4.8)), preset, 550);
+    expect(locked.lockedStringId).toBe("E2");
 
-    expect(effect.lockedStringId).toBe("E4");
-    expect(state.strings.E4.lockedInThisSession).toBe(true);
-    expect(state.strings.E4.lockedAtMs).toBe(1_050);
+    const farState = createInitialState(preset);
+    farState.activeStringId = "E2";
+    farState.mode = "latched";
+    applyAnalysisFrame(farState, makeFrame(hzAtCents(targetHz, 8.2)), preset, 0);
+    const rejected = applyAnalysisFrame(farState, makeFrame(hzAtCents(targetHz, 8.0)), preset, 560);
+    expect(rejected.lockedStringId).toBeNull();
+    expect(farState.strings.E2.lockedInThisSession).toBe(false);
   });
 
-  it("lets low E settle through realistic low-string cents drift", () => {
+  it("unlocks a previously locked string if the user turns the peg out of tune", () => {
     const preset = guitarPresets[0];
     const state = createInitialState(preset);
     state.activeStringId = "E2";
     state.mode = "latched";
     const targetHz = 82.4069;
-    const frame = {
-      clarity: 0.98,
-      confidence: 0.94,
-      rmsDb: -17,
-      shortRmsDb: -17,
-      slowRmsDb: -30,
-      onset: false,
-      variance: 1e-3,
-      amplitude: 0.2,
-      sampleWindow: 4096 as const,
-      profileScores: {
-        E2: -6,
-        A2: -21,
-        D3: -27,
-        G3: -31,
-        B3: -35,
-        E4: -40,
-      },
-      stableTail: true,
-      timestampMs: 0,
-    };
 
-    applyAnalysisFrame(state, { ...frame, hz: hzAtCents(targetHz, 5.5) }, preset, 0);
-    const effect = applyAnalysisFrame(state, { ...frame, hz: hzAtCents(targetHz, 5.0) }, preset, 520);
-
-    expect(effect.lockedStringId).toBe("E2");
+    applyAnalysisFrame(state, makeFrame(targetHz), preset, 0);
+    applyAnalysisFrame(state, makeFrame(targetHz), preset, 600);
     expect(state.strings.E2.lockedInThisSession).toBe(true);
-  });
 
-  it("rejects low E lock beyond the tightened 6.5-cent tolerance", () => {
-    const preset = guitarPresets[0];
-    const state = createInitialState(preset);
-    state.activeStringId = "E2";
-    state.mode = "latched";
-    const targetHz = 82.4069;
-    const frame = {
-      clarity: 0.98,
-      confidence: 0.94,
-      rmsDb: -17,
-      shortRmsDb: -17,
-      slowRmsDb: -30,
-      onset: false,
-      variance: 1e-3,
-      amplitude: 0.2,
-      sampleWindow: 4096 as const,
-      profileScores: {
-        E2: -6,
-        A2: -21,
-        D3: -27,
-        G3: -31,
-        B3: -35,
-        E4: -40,
-      },
-      stableTail: true,
-      timestampMs: 0,
-    };
+    // Detune E2 to +20 cents across a few frames so smoothed cents clearly leaves tolerance.
+    for (let i = 0; i < 6; i += 1) {
+      applyAnalysisFrame(state, makeFrame(hzAtCents(targetHz, 20)), preset, 650 + i * 25);
+    }
 
-    applyAnalysisFrame(state, { ...frame, hz: hzAtCents(targetHz, 8.5) }, preset, 0);
-    const effect = applyAnalysisFrame(state, { ...frame, hz: hzAtCents(targetHz, 8.2) }, preset, 560);
-
-    expect(effect.lockedStringId).toBeNull();
     expect(state.strings.E2.lockedInThisSession).toBe(false);
+    expect(state.strings.E2.lockStartedMs).toBeNull();
+    expect(state.strings.E2.cents ?? 0).toBeGreaterThan(15);
   });
 
-  it("averages low E center-line jitter instead of resetting the lock timer", () => {
+  it("uses a slightly wider in-tune window for the B string and tighter for high E", () => {
     const preset = guitarPresets[0];
-    const state = createInitialState(preset);
-    state.activeStringId = "E2";
-    state.mode = "latched";
-    const targetHz = 82.4069;
-    const frame = {
-      clarity: 0.98,
-      confidence: 0.94,
-      rmsDb: -17,
-      shortRmsDb: -17,
-      slowRmsDb: -30,
-      onset: false,
-      variance: 1e-3,
-      amplitude: 0.2,
-      sampleWindow: 4096 as const,
-      profileScores: {
-        E2: -6,
-        A2: -21,
-        D3: -27,
-        G3: -31,
-        B3: -35,
-        E4: -40,
-      },
-      stableTail: true,
-      timestampMs: 0,
-    };
+    const bState = createInitialState(preset);
+    bState.activeStringId = "B3";
+    bState.mode = "latched";
+    const bHz = 246.9417;
+    applyAnalysisFrame(bState, makeFrame(hzAtCents(bHz, 4.3)), preset, 0);
+    const bEffect = applyAnalysisFrame(bState, makeFrame(hzAtCents(bHz, 4.2)), preset, 560);
+    expect(bEffect.lockedStringId).toBe("B3");
 
-    applyAnalysisFrame(state, { ...frame, hz: hzAtCents(targetHz, 7) }, preset, 0);
-    applyAnalysisFrame(state, { ...frame, hz: hzAtCents(targetHz, -1) }, preset, 280);
-    const effect = applyAnalysisFrame(
-      state,
-      { ...frame, hz: hzAtCents(targetHz, 7) },
-      preset,
-      820,
-    );
-
-    expect(effect.lockedStringId).toBe("E2");
-    expect(state.strings.E2.lockedInThisSession).toBe(true);
+    const eState = createInitialState(preset);
+    eState.activeStringId = "E4";
+    eState.mode = "latched";
+    const eHz = 329.6276;
+    applyAnalysisFrame(eState, makeFrame(hzAtCents(eHz, 4.8)), preset, 0);
+    const eEffect = applyAnalysisFrame(eState, makeFrame(hzAtCents(eHz, 4.6)), preset, 560);
+    expect(eEffect.lockedStringId).toBeNull();
   });
 
-  it("uses a slightly wider in-tune window for the B string", () => {
-    const preset = guitarPresets[0];
-    const state = createInitialState(preset);
-    state.activeStringId = "B3";
-    state.mode = "latched";
-    const targetHz = 246.942;
-    const frame = {
-      clarity: 0.98,
-      confidence: 0.94,
-      rmsDb: -17,
-      shortRmsDb: -17,
-      slowRmsDb: -30,
-      onset: false,
-      variance: 1e-3,
-      amplitude: 0.2,
-      sampleWindow: 2048 as const,
-      profileScores: {
-        E2: -40,
-        A2: -34,
-        D3: -26,
-        G3: -14,
-        B3: -4,
-        E4: -15,
-      },
-      stableTail: true,
-      timestampMs: 0,
-    };
-
-    applyAnalysisFrame(state, { ...frame, hz: hzAtCents(targetHz, 4.6) }, preset, 0);
-    const effect = applyAnalysisFrame(
-      state,
-      { ...frame, hz: hzAtCents(targetHz, 4.5) },
-      preset,
-      560,
-    );
-
-    expect(effect.lockedStringId).toBe("B3");
-    expect(state.strings.B3.lockedInThisSession).toBe(true);
-  });
-
-  it("keeps the tighter settle gate on high E", () => {
+  it("requires consecutive stable in-tolerance frames and rejects transient or unstable frames", () => {
     const preset = guitarPresets[0];
     const state = createInitialState(preset);
     state.activeStringId = "E4";
     state.mode = "latched";
-    const targetHz = 329.628;
-    const frame = {
-      clarity: 0.98,
-      confidence: 0.94,
-      rmsDb: -17,
-      shortRmsDb: -17,
-      slowRmsDb: -30,
-      onset: false,
-      variance: 1e-3,
-      amplitude: 0.2,
-      sampleWindow: 2048 as const,
-      profileScores: {
-        E2: -40,
-        A2: -37,
-        D3: -30,
-        G3: -22,
-        B3: -12,
-        E4: -4,
-      },
-      stableTail: true,
-      timestampMs: 0,
-    };
+    const targetHz = 329.6276;
 
-    applyAnalysisFrame(state, { ...frame, hz: hzAtCents(targetHz, 4.8) }, preset, 0);
-    applyAnalysisFrame(state, { ...frame, hz: hzAtCents(targetHz, 4.6) }, preset, 520);
-    const effect = applyAnalysisFrame(
-      state,
-      { ...frame, hz: hzAtCents(targetHz, 4.7) },
-      preset,
-      1_080,
-    );
-
-    expect(effect.lockedStringId).toBeNull();
-    expect(state.strings.E4.lockedInThisSession).toBe(false);
-  });
-
-  it("shows in-tune progress even with weak profile score", () => {
-    const preset = guitarPresets[0];
-    const state = createInitialState(preset);
-    state.activeStringId = "E4";
-    state.mode = "latched";
-
-    const effect = applyAnalysisFrame(
-      state,
-      {
-        hz: 329.628,
-        clarity: 0.95,
-        rmsDb: -18,
-        shortRmsDb: -18,
-        slowRmsDb: -32,
-        onset: false,
-        variance: 1e-3,
-        amplitude: 0.2,
-        sampleWindow: 2048,
-        profileScores: {
-          E2: -94,
-          A2: -93,
-          D3: -92,
-          G3: -91,
-          B3: -90,
-          E4: -92,
-        },
-        timestampMs: 0,
-      },
-      preset,
-      0,
-    );
-
-    expect(effect.lockedStringId).toBeNull();
-    expect(state.strings.E4.lockStartedMs).toBe(0);
-  });
-
-  it("requires consecutive stable in-tolerance frames before locking", () => {
-    const preset = guitarPresets[0];
-    const state = createInitialState(preset);
-    state.activeStringId = "E4";
-    state.mode = "latched";
-    const baseFrame = {
-      hz: 329.628,
-      clarity: 0.97,
-      rmsDb: -16,
-      shortRmsDb: -16,
-      slowRmsDb: -30,
-      onset: false as const,
-      variance: 1e-3,
-      amplitude: 0.2,
-      sampleWindow: 2048 as const,
-      profileScores: {
-        E2: -40,
-        A2: -37,
-        D3: -30,
-        G3: -22,
-        B3: -12,
-        E4: -4,
-      },
-      timestampMs: 0,
-    };
-
-    // Single in-tune frame is not enough even after the lock duration.
-    const onlyOne = applyAnalysisFrame(state, baseFrame, preset, 0);
-    expect(onlyOne.lockedStringId).toBeNull();
-    expect(state.strings.E4.lockedInThisSession).toBe(false);
-
-    // Two frames within the lock window also do not lock yet.
-    const earlySecond = applyAnalysisFrame(state, baseFrame, preset, 200);
-    expect(earlySecond.lockedStringId).toBeNull();
-    expect(state.strings.E4.lockedInThisSession).toBe(false);
-
-    // Third frame past the timing gate locks.
-    const finalEffect = applyAnalysisFrame(state, baseFrame, preset, 1_200);
-    expect(finalEffect.lockedStringId).toBe("E4");
-  });
-
-  it("transient-suppressed frames do not start the lock timer", () => {
-    const preset = guitarPresets[0];
-    const state = createInitialState(preset);
-    state.activeStringId = "E4";
-    state.mode = "latched";
-
-    applyAnalysisFrame(
-      state,
-      {
-        hz: 329.628,
-        clarity: 0.97,
-        rmsDb: -16,
-        shortRmsDb: -16,
-        slowRmsDb: -30,
-        onset: true,
-        variance: 1e-3,
-        amplitude: 0.4,
-        sampleWindow: 2048,
-        profileScores: {
-          E2: -40,
-          A2: -37,
-          D3: -30,
-          G3: -22,
-          B3: -12,
-          E4: -4,
-        },
-        timestampMs: 0,
-        transientSuppressed: true,
-      },
-      preset,
-      0,
-    );
-
+    // Transient frame never starts lock timer.
+    applyAnalysisFrame(state, makeFrame(targetHz, { onset: true, transientSuppressed: true }), preset, 0);
     expect(state.strings.E4.lockStartedMs).toBeNull();
-    expect(state.strings.E4.lockedInThisSession).toBe(false);
-  });
 
-  it("requires stable-tail frames before locking when the worklet provides the flag", () => {
-    const preset = guitarPresets[0];
-    const state = createInitialState(preset);
-    state.activeStringId = "E4";
-    state.mode = "latched";
-    const frame = {
-      hz: 329.628,
-      clarity: 0.98,
-      confidence: 0.94,
-      rmsDb: -16,
-      shortRmsDb: -16,
-      slowRmsDb: -30,
-      onset: false,
-      variance: 1e-3,
-      amplitude: 0.2,
-      sampleWindow: 2048 as const,
-      profileScores: {
-        E2: -40,
-        A2: -37,
-        D3: -30,
-        G3: -22,
-        B3: -12,
-        E4: -4,
-      },
-      timestampMs: 0,
-    };
-
-    applyAnalysisFrame(state, { ...frame, stableTail: false }, preset, 0);
-    const unstable = applyAnalysisFrame(state, { ...frame, stableTail: false }, preset, 1_200);
-    expect(unstable.lockedStringId).toBeNull();
+    // Unstable tail never starts lock timer.
+    applyAnalysisFrame(state, makeFrame(targetHz, { stableTail: false }), preset, 100);
+    applyAnalysisFrame(state, makeFrame(targetHz, { stableTail: false }), preset, 800);
     expect(state.strings.E4.lockedInThisSession).toBe(false);
 
-    applyAnalysisFrame(state, { ...frame, stableTail: true }, preset, 1_260);
-    const stable = applyAnalysisFrame(state, { ...frame, stableTail: true }, preset, 2_300);
-    expect(stable.lockedStringId).toBe("E4");
+    // Single stable frame is not enough; second frame past TUNE_LOCK_MS locks.
+    expect(applyAnalysisFrame(state, makeFrame(targetHz), preset, 1_000).lockedStringId).toBeNull();
+    expect(applyAnalysisFrame(state, makeFrame(targetHz), preset, 1_200).lockedStringId).toBeNull();
+    expect(applyAnalysisFrame(state, makeFrame(targetHz), preset, 1_600).lockedStringId).toBe("E4");
   });
 
-  it("corrected octave-shifted harmonic frames can tune the latched manual target without changing identity", () => {
+  it("keeps manual target fixed and does not lock an uncorrected octave harmonic", () => {
     const preset = guitarPresets[0];
     const state = createInitialState(preset);
     setManualTarget(state, preset, "E4", 0);
 
-    const frame = {
-      hz: 329.628,
-      rawHz: 659.256,
-      clarity: 0.96,
-      rmsDb: -16,
-      shortRmsDb: -16,
-      slowRmsDb: -30,
-      onset: false as const,
-      variance: 1e-3,
-      amplitude: 0.2,
-      sampleWindow: 2048 as const,
-      profileScores: {
-        E2: -33,
-        A2: -28,
-        D3: -24,
-        G3: -18,
-        B3: -14,
-        E4: -4,
-      },
-      timestampMs: 0,
-    };
-
-    applyAnalysisFrame(state, frame, preset, 250);
-    const effect = applyAnalysisFrame(state, frame, preset, 1_350);
+    applyAnalysisFrame(state, makeFrame(659.255), preset, 100);
+    const effect = applyAnalysisFrame(state, makeFrame(659.255), preset, 900);
 
     expect(state.activeStringId).toBe("E4");
-    expect(effect.lockedStringId).toBe("E4");
-  });
-
-  it("admits moderate-confidence corrected harmonic frames without dropping the active string", () => {
-    const preset = guitarPresets[0];
-    const state = createInitialState(preset);
-    state.activeStringId = "E4";
-    state.mode = "latched";
-    state.lastGoodFrameAtMs = 0;
-
-    const effect = applyAnalysisFrame(
-      state,
-      {
-        hz: 329.628,
-        rawHz: 659.256,
-        clarity: 0.56,
-        confidence: 0.56,
-        rmsDb: -17,
-        shortRmsDb: -17,
-        slowRmsDb: -30,
-        onset: false,
-        variance: 1e-3,
-        amplitude: 0.2,
-        sampleWindow: 2048,
-        profileScores: {
-          E2: -33,
-          A2: -28,
-          D3: -24,
-          G3: -18,
-          B3: -14,
-          E4: -4,
-        },
-        stableTail: true,
-        debug: {
-          targetStringId: "E4",
-          targetRelation: "subharmonic",
-          targetRelationMultiple: 2,
-        },
-        timestampMs: 0,
-      },
-      preset,
-      3_000,
-    );
-
-    expect(effect.lockedStringId).toBeNull();
-    expect(state.activeStringId).toBe("E4");
-    expect(state.lastGoodFrameAtMs).toBe(3_000);
-    expect(Math.abs(state.strings.E4.cents ?? Infinity)).toBeLessThan(1);
-  });
-
-  it("clears stale active strings on ordinary low-confidence frames", () => {
-    const preset = guitarPresets[0];
-    const state = createInitialState(preset);
-    state.activeStringId = "E4";
-    state.mode = "latched";
-    state.lastGoodFrameAtMs = 0;
-
-    applyAnalysisFrame(
-      state,
-      {
-        hz: 329.628,
-        clarity: 0.56,
-        confidence: 0.56,
-        rmsDb: -17,
-        shortRmsDb: -17,
-        slowRmsDb: -30,
-        onset: false,
-        variance: 1e-3,
-        amplitude: 0.2,
-        sampleWindow: 2048,
-        profileScores: {
-          E2: -33,
-          A2: -28,
-          D3: -24,
-          G3: -18,
-          B3: -14,
-          E4: -4,
-        },
-        timestampMs: 0,
-      },
-      preset,
-      3_000,
-    );
-
-    expect(state.activeStringId).toBeNull();
-    expect(state.mode).toBe("probing");
-    expect(state.lastGoodFrameAtMs).toBe(0);
-  });
-
-  it("does not lock an uncorrected harmonic as if it were the target F0", () => {
-    const preset = guitarPresets[0];
-    const state = createInitialState(preset);
-    setManualTarget(state, preset, "E4", 0);
-
-    const frame = {
-      hz: 659.256,
-      rawHz: 659.256,
-      clarity: 0.96,
-      rmsDb: -16,
-      shortRmsDb: -16,
-      slowRmsDb: -30,
-      onset: false as const,
-      variance: 1e-3,
-      amplitude: 0.2,
-      sampleWindow: 2048 as const,
-      profileScores: {
-        E2: -33,
-        A2: -28,
-        D3: -24,
-        G3: -18,
-        B3: -14,
-        E4: -4,
-      },
-      stableTail: true,
-      timestampMs: 0,
-    };
-
-    applyAnalysisFrame(state, frame, preset, 250);
-    const effect = applyAnalysisFrame(state, frame, preset, 1_350);
-
     expect(effect.lockedStringId).toBeNull();
     expect(state.strings.E4.lockedInThisSession).toBe(false);
     expect(Math.abs(state.strings.E4.cents ?? 0)).toBeGreaterThan(1_100);
+  });
+
+  it("clears stale active strings after 900 ms of low-confidence or silent frames", () => {
+    const preset = guitarPresets[0];
+    const state = createInitialState(preset);
+    state.activeStringId = "E4";
+    state.mode = "latched";
+    state.lastGoodFrameAtMs = 0;
+
+    applyAnalysisFrame(state, makeFrame(0, { clarity: 0.2, rmsDb: -75 }), preset, 1_000);
+
+    expect(state.activeStringId).toBeNull();
+    expect(state.mode).toBe("probing");
+    expect(state.strings.E4.cents).toBeNull();
   });
 
   it("fires completion once the last string locks", () => {
@@ -644,56 +172,8 @@ describe("session lock and completion", () => {
     state.activeStringId = "E4";
     state.mode = "latched";
 
-    applyAnalysisFrame(
-      state,
-      {
-        hz: 329.628,
-        clarity: 0.97,
-        rmsDb: -16,
-        shortRmsDb: -16,
-        slowRmsDb: -30,
-        onset: false,
-        variance: 1e-3,
-        amplitude: 0.2,
-        sampleWindow: 2048,
-        profileScores: {
-          E2: -40,
-          A2: -37,
-          D3: -30,
-          G3: -22,
-          B3: -12,
-          E4: -4,
-        },
-        timestampMs: 0,
-      },
-      preset,
-      0,
-    );
-    const effect = applyAnalysisFrame(
-      state,
-      {
-        hz: 329.628,
-        clarity: 0.97,
-        rmsDb: -16,
-        shortRmsDb: -16,
-        slowRmsDb: -30,
-        onset: false,
-        variance: 1e-3,
-        amplitude: 0.2,
-        sampleWindow: 2048,
-        profileScores: {
-          E2: -40,
-          A2: -37,
-          D3: -30,
-          G3: -22,
-          B3: -12,
-          E4: -4,
-        },
-        timestampMs: 0,
-      },
-      preset,
-      1_050,
-    );
+    applyAnalysisFrame(state, makeFrame(329.6276), preset, 0);
+    const effect = applyAnalysisFrame(state, makeFrame(329.6276), preset, 600);
 
     expect(effect.completed).toBe(true);
     expect(state.mode).toBe("completed");

@@ -3,33 +3,38 @@ import { absoluteLogDistance, centsFromHz } from "../audio/note-math";
 import { resolveStringTargetHz, type InstrumentString, type TuningPreset } from "../domain/instrument";
 
 export type TunerMode = "idle" | "probing" | "latched" | "locked" | "completed";
+
 export const TUNE_LOCK_MS = 500;
 export const LOCK_STABLE_FRAMES = 2;
 export const BASE_LOCK_TOLERANCE_CENTS = 4;
-export const LOW_STRING_LOCK_TOLERANCE_CENTS = 6.5;
-export const B_STRING_LOCK_TOLERANCE_CENTS = 5;
-export const NEAR_TUNED_JITTER_TOLERANCE_CENTS = 3;
+export const LOW_STRING_LOCK_TOLERANCE_CENTS = 6;
+export const B_STRING_LOCK_TOLERANCE_CENTS = 4.5;
+export const NEAR_TUNED_JITTER_TOLERANCE_CENTS = 2.5;
+export const UNLOCK_HYSTERESIS_CENTS = 3;
 export const LOW_STRING_LOCK_HZ = 90;
-export const HIGH_CONFIDENCE_CLARITY = 0.9;
-export const HIGH_CONFIDENCE_RMS_DB = -45;
-const DIRECT_FRAME_MIN_CONFIDENCE = 0.7;
-const CORRECTED_FRAME_MIN_CONFIDENCE = 0.55;
-const PROFILE_PENALTY_CENTS_PER_DB = 5;
-const PROFILE_PENALTY_MAX_CENTS = 120;
-const MAX_STRING_PITCH_DISTANCE_CENTS = 220;
+
+const MIN_VOICED_CLARITY = 0.78;
+const MIN_VOICED_RMS_DB = -54;
+const INSTANT_ACQUIRE_CLARITY = 0.9;
+const INSTANT_ACQUIRE_MAX_CENTS = 150;
+const MAX_STRING_PITCH_DISTANCE_CENTS = 250;
+const SWITCH_HYSTERESIS_CENTS = 25;
+const SWITCH_FRAMES_AFTER_ONSET = 2;
+const SWITCH_FRAMES_STEADY = 3;
+const ONSET_FAST_SWITCH_WINDOW_MS = 250;
 const STALE_ACTIVE_TIMEOUT_MS = 900;
-const ONSET_SWITCH_MIN_DELTA_CENTS = 150;
+const SESSION_RESET_IDLE_MS = 90_000;
+const CENTS_SMOOTH_ALPHA = 0.4;
+const CENTS_SNAP_JUMP_THRESHOLD = 100;
 
 export interface StringVisualState {
   cents: number | null;
   instantCents: number | null;
   rawCents: number | null;
-  pitchPenaltyCents: number;
   amplitude: number;
   lockedInThisSession: boolean;
   lockStartedMs: number | null;
   lockedAtMs: number | null;
-  scoreDb: number;
   inToleranceFrames: number;
 }
 
@@ -40,9 +45,9 @@ export interface AppState {
   manualTargetStringId: string | null;
   probeStringId: string | null;
   probeLeadFrames: number;
-  onsetLatchUntilMs: number;
-  lastOnsetAtMs: number;
+  switchCandidateId: string | null;
   switchLeadFrames: number;
+  lastOnsetAtMs: number;
   lastGoodFrameAtMs: number;
   lastActivityAtMs: number;
   completedAtMs: number | null;
@@ -54,8 +59,6 @@ export interface FrameEffects {
   completed: boolean;
 }
 
-type LegacyTransientFrame = AnalysisFrame & { transient?: boolean };
-
 export function createInitialState(preset: TuningPreset): AppState {
   return {
     mode: "idle",
@@ -64,9 +67,9 @@ export function createInitialState(preset: TuningPreset): AppState {
     manualTargetStringId: null,
     probeStringId: null,
     probeLeadFrames: 0,
-    onsetLatchUntilMs: 0,
-    lastOnsetAtMs: -Infinity,
+    switchCandidateId: null,
     switchLeadFrames: 0,
+    lastOnsetAtMs: -Infinity,
     lastGoodFrameAtMs: 0,
     lastActivityAtMs: 0,
     completedAtMs: null,
@@ -77,12 +80,10 @@ export function createInitialState(preset: TuningPreset): AppState {
           cents: null,
           instantCents: null,
           rawCents: null,
-          pitchPenaltyCents: 0,
           amplitude: 0,
           lockedInThisSession: false,
           lockStartedMs: null,
           lockedAtMs: null,
-          scoreDb: -120,
           inToleranceFrames: 0,
         },
       ]),
@@ -90,20 +91,8 @@ export function createInitialState(preset: TuningPreset): AppState {
   };
 }
 
-function sameNoteClass(a: InstrumentString, b: InstrumentString): boolean {
-  return a.id.slice(0, -1) === b.id.slice(0, -1);
-}
-
-function tuningCentsFromHz(frequency: number, referenceHz: number): { rawCents: number; cents: number; penalty: number } {
-  const rawCents = centsFromHz(frequency, referenceHz);
-  return { rawCents, cents: rawCents, penalty: 0 };
-}
-
-function lockToleranceCents(stringDef: InstrumentString): number {
-  const targetHz = resolveStringTargetHz(stringDef);
-  if (targetHz < LOW_STRING_LOCK_HZ) return LOW_STRING_LOCK_TOLERANCE_CENTS;
-  if (stringDef.id.startsWith("B")) return B_STRING_LOCK_TOLERANCE_CENTS;
-  return BASE_LOCK_TOLERANCE_CENTS;
+export function resetForPreset(preset: TuningPreset): AppState {
+  return createInitialState(preset);
 }
 
 export function nearestPresetStringByLogDistance(
@@ -118,190 +107,38 @@ export function nearestPresetStringByLogDistance(
   );
 }
 
-function frameAdmitted(frame: AnalysisFrame): boolean {
-  const correctedTarget =
-    frame.debug?.targetStringId &&
-    frame.debug.targetRelation !== undefined &&
-    frame.debug.targetRelation !== null &&
-    frame.debug.targetRelation !== "direct";
-  const pitchConfidence = typeof frame.confidence === "number" ? frame.confidence : frame.clarity;
-  const minConfidence =
-    typeof frame.confidence === "number"
-      ? correctedTarget
-        ? CORRECTED_FRAME_MIN_CONFIDENCE
-        : DIRECT_FRAME_MIN_CONFIDENCE
-      : 0.82;
-  const minRmsDb = pitchConfidence >= 0.85 ? -64 : -55;
-  return (
-    frame.rmsDb >= minRmsDb &&
-    pitchConfidence >= minConfidence &&
-    Object.keys(frame.profileScores).length > 0
-  );
+function lockToleranceCents(stringDef: InstrumentString): number {
+  const targetHz = resolveStringTargetHz(stringDef);
+  if (targetHz < LOW_STRING_LOCK_HZ) return LOW_STRING_LOCK_TOLERANCE_CENTS;
+  if (stringDef.id.startsWith("B")) return B_STRING_LOCK_TOLERANCE_CENTS;
+  return BASE_LOCK_TOLERANCE_CENTS;
+}
+
+function frameClarity(frame: AnalysisFrame): number {
+  return typeof frame.confidence === "number" ? frame.confidence : frame.clarity;
 }
 
 function frameTransient(frame: AnalysisFrame): boolean {
-  const legacy = frame as LegacyTransientFrame;
-  return frame.onset === true || frame.transientSuppressed === true || legacy.transient === true;
+  return frame.onset === true || frame.transientSuppressed === true;
 }
 
-function framePitchStrong(frame: AnalysisFrame): boolean {
-  if (typeof frame.confidence === "number") {
-    return frame.confidence >= DIRECT_FRAME_MIN_CONFIDENCE;
-  }
-  return frame.clarity >= HIGH_CONFIDENCE_CLARITY && frame.rmsDb >= HIGH_CONFIDENCE_RMS_DB;
-}
-
-function frameHighConfidence(frame: AnalysisFrame): boolean {
+function isVoicedFrame(frame: AnalysisFrame): boolean {
+  if (frame.hz <= 0 || !Number.isFinite(frame.hz)) return false;
+  if (frameTransient(frame)) return false;
   if (frame.lowConfidence === true) return false;
-  return framePitchStrong(frame);
+  if (frame.rmsDb < MIN_VOICED_RMS_DB) return false;
+  return frameClarity(frame) >= MIN_VOICED_CLARITY;
 }
 
 function frameStableTail(frame: AnalysisFrame): boolean {
   return typeof frame.stableTail === "boolean" ? frame.stableTail : true;
 }
 
-function smoothCents(previous: number | null, next: number | null): number | null {
-  if (next === null) return null;
-  if (previous === null || Math.abs(next - previous) > 150) return next;
-  return previous + (next - previous) * 0.42;
-}
-
-function hydrateFrameLevels(state: AppState, frame: AnalysisFrame, preset: TuningPreset): void {
-  for (const stringDef of preset.strings) {
-    const targetState = state.strings[stringDef.id];
-    targetState.amplitude = frame.amplitude;
-    targetState.scoreDb = frame.profileScores[stringDef.id] ?? -120;
+function smoothCents(previous: number | null, next: number): number {
+  if (previous === null || Math.abs(next - previous) > CENTS_SNAP_JUMP_THRESHOLD) {
+    return next;
   }
-}
-
-function hydrateFramePitchIntoStrings(state: AppState, frame: AnalysisFrame, preset: TuningPreset): void {
-  for (const stringDef of preset.strings) {
-    const targetState = state.strings[stringDef.id];
-    if (frame.hz > 0) {
-      const tuningCents = tuningCentsFromHz(frame.hz, resolveStringTargetHz(stringDef));
-      targetState.rawCents = tuningCents.rawCents;
-      targetState.instantCents = tuningCents.cents;
-      targetState.pitchPenaltyCents = tuningCents.penalty;
-      targetState.cents = smoothCents(targetState.cents, tuningCents.cents);
-    } else {
-      targetState.rawCents = null;
-      targetState.instantCents = null;
-      targetState.pitchPenaltyCents = 0;
-      targetState.cents = smoothCents(targetState.cents, null);
-    }
-  }
-}
-
-function clearPitchState(state: AppState): void {
-  for (const stringState of Object.values(state.strings)) {
-    stringState.rawCents = null;
-    stringState.instantCents = null;
-    stringState.cents = null;
-    stringState.pitchPenaltyCents = 0;
-  }
-}
-
-function candidatePitchDistance(state: StringVisualState): number {
-  const rawCents = state.rawCents;
-  const cents = state.cents;
-  if (rawCents === null || cents === null) return Infinity;
-  return Math.abs(cents) + state.pitchPenaltyCents;
-}
-
-function bestProfileScore(state: AppState): number {
-  return Object.values(state.strings).reduce(
-    (best, stringState) => Math.max(best, stringState.scoreDb),
-    -120,
-  );
-}
-
-function profilePenaltyCents(stringState: StringVisualState, frameBestScoreDb: number): number {
-  const deficitDb = Math.max(0, frameBestScoreDb - stringState.scoreDb);
-  return Math.min(PROFILE_PENALTY_MAX_CENTS, deficitDb * PROFILE_PENALTY_CENTS_PER_DB);
-}
-
-function weightedPitchDistance(
-  stringState: StringVisualState,
-  frameBestScoreDb: number,
-): number {
-  const baseDistance = candidatePitchDistance(stringState);
-  if (!Number.isFinite(baseDistance)) return Infinity;
-  return baseDistance + profilePenaltyCents(stringState, frameBestScoreDb);
-}
-
-function likelyFrameString(
-  state: AppState,
-  preset: TuningPreset,
-): { stringDef: InstrumentString; scoreDb: number; pitchDistance: number; basePitchDistance: number } | null {
-  const frameBestScoreDb = bestProfileScore(state);
-  const candidates = preset.strings
-    .map((stringDef) => {
-      const stringState = state.strings[stringDef.id];
-      return {
-        stringDef,
-        scoreDb: stringState.scoreDb,
-        pitchDistance: weightedPitchDistance(stringState, frameBestScoreDb),
-        basePitchDistance: candidatePitchDistance(stringState),
-      };
-    })
-    .filter((candidate) => candidate.basePitchDistance <= MAX_STRING_PITCH_DISTANCE_CENTS);
-
-  const ranked = candidates.sort((a, b) => {
-    const distanceDelta = sameNoteClass(a.stringDef, b.stringDef)
-      ? a.basePitchDistance - b.basePitchDistance
-      : a.pitchDistance - b.pitchDistance;
-    if (!sameNoteClass(a.stringDef, b.stringDef) && Math.abs(distanceDelta) >= 12) {
-      return distanceDelta;
-    }
-    if (Math.abs(distanceDelta) >= 30) return distanceDelta;
-    return b.scoreDb - a.scoreDb;
-  });
-
-  return ranked[0] ?? null;
-}
-
-function bestChallenger(
-  state: AppState,
-  preset: TuningPreset,
-): {
-  stringDef: InstrumentString;
-  marginDb: number;
-  scoreDb: number;
-  pitchDistance: number;
-  basePitchDistance: number;
-} | null {
-  const active = preset.strings.find((stringDef) => stringDef.id === state.activeStringId);
-  if (!active) return null;
-  const frameBestScoreDb = bestProfileScore(state);
-  const candidates = preset.strings
-    .filter((stringDef) => stringDef.id !== active.id)
-    .map((stringDef) => {
-      const stringState = state.strings[stringDef.id];
-      return {
-        stringDef,
-        pitchDistance: weightedPitchDistance(stringState, frameBestScoreDb),
-        basePitchDistance: candidatePitchDistance(stringState),
-        scoreDb: stringState.scoreDb,
-        marginDb: sameNoteClass(stringDef, active) ? 6 : 3,
-      };
-    })
-    .filter((candidate) => candidate.basePitchDistance <= MAX_STRING_PITCH_DISTANCE_CENTS)
-    .sort((a, b) => {
-      const distanceDelta = sameNoteClass(a.stringDef, b.stringDef)
-        ? a.basePitchDistance - b.basePitchDistance
-        : a.pitchDistance - b.pitchDistance;
-      if (!sameNoteClass(a.stringDef, b.stringDef) && Math.abs(distanceDelta) >= 12) {
-        return distanceDelta;
-      }
-      if (Math.abs(distanceDelta) >= 30) return distanceDelta;
-      return b.scoreDb - a.scoreDb;
-    });
-
-  return candidates[0] ?? null;
-}
-
-function everyStringLocked(state: AppState, preset: TuningPreset): boolean {
-  return preset.strings.every((stringDef) => state.strings[stringDef.id].lockedInThisSession);
+  return previous + (next - previous) * CENTS_SMOOTH_ALPHA;
 }
 
 function resetProbe(state: AppState): void {
@@ -309,31 +146,59 @@ function resetProbe(state: AppState): void {
   state.probeLeadFrames = 0;
 }
 
-function latchString(state: AppState, stringId: string, nowMs: number, latchMs: number): void {
+function resetSwitch(state: AppState): void {
+  state.switchCandidateId = null;
+  state.switchLeadFrames = 0;
+}
+
+function clearPitchReadouts(state: AppState): void {
+  for (const stringState of Object.values(state.strings)) {
+    stringState.rawCents = null;
+    stringState.instantCents = null;
+    stringState.cents = null;
+  }
+}
+
+function everyStringLocked(state: AppState, preset: TuningPreset): boolean {
+  return preset.strings.every((stringDef) => state.strings[stringDef.id].lockedInThisSession);
+}
+
+function activateString(state: AppState, stringId: string): void {
   const previous = state.activeStringId;
   state.activeStringId = stringId;
-  state.onsetLatchUntilMs = nowMs + latchMs;
-  state.switchLeadFrames = 0;
   resetProbe(state);
-  state.mode = "latched";
+  resetSwitch(state);
+  if (state.completedAtMs === null) {
+    state.mode = "latched";
+  }
+
   if (previous && previous !== stringId) {
     const prevState = state.strings[previous];
     if (prevState) {
+      prevState.rawCents = null;
+      prevState.instantCents = null;
+      prevState.cents = null;
       prevState.lockStartedMs = null;
       prevState.inToleranceFrames = 0;
     }
   }
-}
 
-export function resetForPreset(preset: TuningPreset): AppState {
-  return createInitialState(preset);
+  // Start the newly active string fresh with no stale smoothed cents.
+  const nextState = state.strings[stringId];
+  if (nextState && previous !== stringId) {
+    nextState.cents = null;
+    nextState.rawCents = null;
+    nextState.instantCents = null;
+    nextState.lockStartedMs = null;
+    nextState.inToleranceFrames = 0;
+  }
 }
 
 export function setManualTarget(
   state: AppState,
   preset: TuningPreset,
   stringId: string | null,
-  nowMs: number,
+  _nowMs: number,
 ): void {
   if (stringId === null) {
     state.manualTargetStringId = null;
@@ -342,7 +207,7 @@ export function setManualTarget(
   const stringDef = preset.strings.find((s) => s.id === stringId);
   if (!stringDef) return;
   state.manualTargetStringId = stringId;
-  latchString(state, stringId, nowMs, 200);
+  activateString(state, stringId);
 }
 
 export function applyAnalysisFrame(
@@ -351,38 +216,13 @@ export function applyAnalysisFrame(
   preset: TuningPreset,
   nowMs: number,
 ): FrameEffects {
-  if (nowMs - state.lastActivityAtMs >= 90_000) {
-    const fresh = createInitialState(preset);
-    Object.assign(state, fresh);
+  if (state.lastActivityAtMs > 0 && nowMs - state.lastActivityAtMs >= SESSION_RESET_IDLE_MS) {
+    Object.assign(state, createInitialState(preset));
   }
-
-  hydrateFrameLevels(state, frame, preset);
-
-  if (!frameAdmitted(frame)) {
-    if (state.activeStringId && nowMs - state.lastGoodFrameAtMs >= STALE_ACTIVE_TIMEOUT_MS) {
-      state.activeStringId = null;
-      state.mode = "probing";
-      state.switchLeadFrames = 0;
-      resetProbe(state);
-      clearPitchState(state);
-    }
-    return { lockedStringId: null, completed: false };
-  }
-
-  state.lastGoodFrameAtMs = nowMs;
-  state.lastActivityAtMs = nowMs;
-  if (state.mode === "idle") state.mode = "probing";
-
-  const transient = frameTransient(frame);
-  if (!transient || (frame.onset && frame.hz > 0)) {
-    hydrateFramePitchIntoStrings(state, frame, preset);
-  }
-
-  const highConfidence = frameHighConfidence(frame);
-  const stableTail = frameStableTail(frame);
 
   if (frame.onset) {
     state.lastOnsetAtMs = nowMs;
+    resetSwitch(state);
     if (state.activeStringId) {
       const activeState = state.strings[state.activeStringId];
       if (activeState) {
@@ -392,146 +232,154 @@ export function applyAnalysisFrame(
     }
   }
 
-  if (frame.onset && frame.hz > 0 && !state.activeStringId) {
-    const target = state.manualTargetStringId
-      ? preset.strings.find((s) => s.id === state.manualTargetStringId)
-      : undefined;
-    const detected = target ? null : likelyFrameString(state, preset);
-    const nearest = target ?? detected?.stringDef ?? nearestPresetStringByLogDistance(frame.hz, preset);
-    latchString(state, nearest.id, nowMs, 60);
-  } else if (
-    frame.onset &&
-    frame.hz > 0 &&
-    state.activeStringId &&
-    !state.manualTargetStringId &&
-    framePitchStrong(frame)
-  ) {
-    const activeDef = preset.strings.find((s) => s.id === state.activeStringId);
-    const detected = likelyFrameString(state, preset);
-    const candidate = detected?.stringDef ?? nearestPresetStringByLogDistance(frame.hz, preset);
-    if (
-      activeDef &&
-      candidate.id !== state.activeStringId &&
-      Math.abs(centsFromHz(frame.hz, resolveStringTargetHz(activeDef))) >= ONSET_SWITCH_MIN_DELTA_CENTS &&
-      Math.abs(centsFromHz(frame.hz, resolveStringTargetHz(candidate))) <= MAX_STRING_PITCH_DISTANCE_CENTS
-    ) {
-      latchString(state, candidate.id, nowMs, 60);
+  if (!isVoicedFrame(frame)) {
+    for (const stringState of Object.values(state.strings)) {
+      stringState.amplitude = Math.max(frame.amplitude, stringState.amplitude * 0.8);
     }
-  } else if (frame.hz > 0 && !state.activeStringId && highConfidence) {
-    // Acquire by probe only when we have high-confidence evidence.
-    if (state.manualTargetStringId) {
-      latchString(state, state.manualTargetStringId, nowMs, 60);
-    } else {
-      const detected = likelyFrameString(state, preset);
-      if (detected) {
-        if (state.probeStringId === detected.stringDef.id) {
-          state.probeLeadFrames += 1;
-        } else {
-          state.probeStringId = detected.stringDef.id;
-          state.probeLeadFrames = 1;
-        }
-        if (state.probeLeadFrames >= 2) {
-          latchString(state, detected.stringDef.id, nowMs, 60);
-        }
-      } else {
-        resetProbe(state);
-      }
-    }
-  } else if (!highConfidence && !state.activeStringId) {
-    // Low-confidence hold: do not probe up from nothing.
     resetProbe(state);
+    resetSwitch(state);
+
+    if (
+      state.activeStringId &&
+      !state.manualTargetStringId &&
+      nowMs - state.lastGoodFrameAtMs >= STALE_ACTIVE_TIMEOUT_MS
+    ) {
+      const prev = state.strings[state.activeStringId];
+      if (prev) {
+        prev.lockStartedMs = null;
+        prev.inToleranceFrames = 0;
+      }
+      state.activeStringId = null;
+      if (state.completedAtMs === null) {
+        state.mode = "probing";
+      }
+      clearPitchReadouts(state);
+    }
+    return { lockedStringId: null, completed: false };
   }
 
-  if (state.activeStringId) {
-    const activeState = state.strings[state.activeStringId];
-    const activeDef = preset.strings.find((stringDef) => stringDef.id === state.activeStringId);
-    // Challenger switching only when frame is stable and high confidence.
-    if (highConfidence && !transient && !state.manualTargetStringId) {
-      const challenger = bestChallenger(state, preset);
-      const activePitchDistance = weightedPitchDistance(activeState, bestProfileScore(state));
-      const challengerPitchDistance =
-        challenger && activeDef && sameNoteClass(challenger.stringDef, activeDef)
-          ? challenger.basePitchDistance
-          : challenger?.pitchDistance;
-      const activeSwitchDistance =
-        challenger && activeDef && sameNoteClass(challenger.stringDef, activeDef)
-          ? candidatePitchDistance(activeState)
-          : activePitchDistance;
-      const requiredSwitchFrames = nowMs - state.lastOnsetAtMs <= 150 ? 2 : 4;
+  state.lastGoodFrameAtMs = nowMs;
+  state.lastActivityAtMs = nowMs;
+  if (state.mode === "idle") {
+    state.mode = "probing";
+  }
 
-      if (
-        challenger &&
-        activeDef &&
-        challengerPitchDistance !== undefined &&
-        nowMs > state.onsetLatchUntilMs &&
-        (challengerPitchDistance + 24 <= activeSwitchDistance ||
-          (activeSwitchDistance > 80 &&
-            challenger.scoreDb >= activeState.scoreDb + challenger.marginDb))
-      ) {
-        state.switchLeadFrames += 1;
-        if (state.switchLeadFrames >= requiredSwitchFrames) {
-          state.activeStringId = challenger.stringDef.id;
-          state.switchLeadFrames = 0;
-          // Reset lock progress on the previous string.
-          activeState.lockStartedMs = null;
-          activeState.inToleranceFrames = 0;
-        }
-      } else {
-        state.switchLeadFrames = 0;
-      }
-    } else {
-      // Low confidence or transient: hold previous active, decay switch lead gently.
-      state.switchLeadFrames = Math.max(0, state.switchLeadFrames - 1);
+  for (const stringState of Object.values(state.strings)) {
+    stringState.amplitude = frame.amplitude;
+  }
+
+  // One-way string selection from instantaneous frame.hz ONLY (never from smoothed dot cents).
+  const clarity = frameClarity(frame);
+  if (state.manualTargetStringId) {
+    if (state.activeStringId !== state.manualTargetStringId) {
+      activateString(state, state.manualTargetStringId);
+    }
+  } else {
+    const nearest = nearestPresetStringByLogDistance(frame.hz, preset);
+    const nearestDist = Math.abs(centsFromHz(frame.hz, resolveStringTargetHz(nearest)));
+
+    // Ignore out-of-range frequencies (e.g. hum or distant harmonics) in auto mode
+    // so they never hijack the active string's dot.
+    if (nearestDist > MAX_STRING_PITCH_DISTANCE_CENTS) {
+      resetProbe(state);
+      resetSwitch(state);
+      return { lockedStringId: null, completed: false };
     }
 
-    const currentId = state.activeStringId;
-    const current = state.strings[currentId];
-    const currentDef = preset.strings.find((stringDef) => stringDef.id === currentId);
-    const toleranceCents = currentDef ? lockToleranceCents(currentDef) : BASE_LOCK_TOLERANCE_CENTS;
-    const displayCentsAbs = Math.abs(current.cents ?? Infinity);
-    const instantCentsAbs = Math.abs(current.instantCents ?? Infinity);
-    const instantJitterLimit = toleranceCents + NEAR_TUNED_JITTER_TOLERANCE_CENTS;
-    const inTune = displayCentsAbs <= toleranceCents && instantCentsAbs <= instantJitterLimit;
-    const lockEligible =
-      inTune &&
-      weightedPitchDistance(current, bestProfileScore(state)) <= 120 &&
-      !transient &&
-      highConfidence &&
-      stableTail;
-
-    if (lockEligible) {
-      current.lockStartedMs ??= nowMs;
-      current.inToleranceFrames += 1;
-      if (
-        !current.lockedInThisSession &&
-        current.inToleranceFrames >= LOCK_STABLE_FRAMES &&
-        nowMs - current.lockStartedMs >= TUNE_LOCK_MS
-      ) {
-        current.lockedInThisSession = true;
-        current.lockedAtMs = nowMs;
-        state.mode = "locked";
-        const completed = everyStringLocked(state, preset);
-        if (completed && state.completedAtMs === null) {
-          state.completedAtMs = nowMs;
-          state.mode = "completed";
-        }
-        return { lockedStringId: currentId, completed };
+    if (!state.activeStringId) {
+      if (state.probeStringId === nearest.id) {
+        state.probeLeadFrames += 1;
+      } else {
+        state.probeStringId = nearest.id;
+        state.probeLeadFrames = 1;
       }
-    } else if (transient || !highConfidence) {
-      // Hold lock progress visually but don't advance it; reset stable count on
-      // out-of-tolerance evidence, otherwise just pause.
-      if (!inTune) {
-        current.lockStartedMs = null;
-        current.inToleranceFrames = 0;
-        if (state.completedAtMs === null) state.mode = "latched";
+      const instantAcquire =
+        clarity >= INSTANT_ACQUIRE_CLARITY && nearestDist <= INSTANT_ACQUIRE_MAX_CENTS;
+      if (state.probeLeadFrames >= 2 || instantAcquire) {
+        activateString(state, nearest.id);
+      }
+    } else if (nearest.id !== state.activeStringId) {
+      const activeDef = preset.strings.find((s) => s.id === state.activeStringId);
+      const activeDist = activeDef
+        ? Math.abs(centsFromHz(frame.hz, resolveStringTargetHz(activeDef)))
+        : Infinity;
+
+      if (nearestDist + SWITCH_HYSTERESIS_CENTS <= activeDist) {
+        if (state.switchCandidateId === nearest.id) {
+          state.switchLeadFrames += 1;
+        } else {
+          state.switchCandidateId = nearest.id;
+          state.switchLeadFrames = 1;
+        }
+        const requiredFrames =
+          nowMs - state.lastOnsetAtMs <= ONSET_FAST_SWITCH_WINDOW_MS
+            ? SWITCH_FRAMES_AFTER_ONSET
+            : SWITCH_FRAMES_STEADY;
+        if (state.switchLeadFrames >= requiredFrames) {
+          activateString(state, nearest.id);
+        }
+      } else {
+        resetSwitch(state);
       }
     } else {
-      // High-confidence, non-transient, out of tolerance: reset lock progress.
-      current.lockStartedMs = null;
-      current.inToleranceFrames = 0;
-      if (state.completedAtMs === null) {
-        state.mode = "latched";
+      resetSwitch(state);
+    }
+  }
+
+  if (!state.activeStringId) {
+    return { lockedStringId: null, completed: false };
+  }
+
+  const currentId = state.activeStringId;
+  const currentDef = preset.strings.find((s) => s.id === currentId);
+  const current = state.strings[currentId];
+  if (!currentDef || !current) {
+    return { lockedStringId: null, completed: false };
+  }
+
+  // Continuous live pitch offset for the active string ONLY.
+  const rawCents = centsFromHz(frame.hz, resolveStringTargetHz(currentDef));
+  current.rawCents = rawCents;
+  current.instantCents = rawCents;
+  current.cents = smoothCents(current.cents, rawCents);
+
+  const tolerance = lockToleranceCents(currentDef);
+  const displayAbs = Math.abs(current.cents);
+  const rawAbs = Math.abs(rawCents);
+  const inTune =
+    displayAbs <= tolerance && rawAbs <= tolerance + NEAR_TUNED_JITTER_TOLERANCE_CENTS;
+
+  if (inTune && frameStableTail(frame)) {
+    current.lockStartedMs ??= nowMs;
+    current.inToleranceFrames += 1;
+
+    if (
+      !current.lockedInThisSession &&
+      current.inToleranceFrames >= LOCK_STABLE_FRAMES &&
+      nowMs - current.lockStartedMs >= TUNE_LOCK_MS
+    ) {
+      current.lockedInThisSession = true;
+      current.lockedAtMs = nowMs;
+      state.mode = "locked";
+      const completed = everyStringLocked(state, preset);
+      if (completed && state.completedAtMs === null) {
+        state.completedAtMs = nowMs;
+        state.mode = "completed";
       }
+      return { lockedStringId: currentId, completed };
+    }
+  } else if (!inTune) {
+    current.lockStartedMs = null;
+    current.inToleranceFrames = 0;
+    // If the user actively detunes a previously locked string, release its lock
+    // so the dot and color honestly track the live pitch again.
+    if (current.lockedInThisSession && displayAbs > tolerance + UNLOCK_HYSTERESIS_CENTS) {
+      current.lockedInThisSession = false;
+      current.lockedAtMs = null;
+      state.completedAtMs = null;
+    }
+    if (state.completedAtMs === null) {
+      state.mode = "latched";
     }
   }
 

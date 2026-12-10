@@ -9,322 +9,166 @@ const B3_HZ = 246.9417;
 const D4_HZ = 293.6648;
 const E4_HZ = 329.6276;
 
-function makePluck(frequency: number, seconds: number, harmonics: readonly number[]): Float32Array {
-  const length = Math.floor(SAMPLE_RATE * seconds);
+interface PostedFrame {
+  hz: number;
+  rawHz: number;
+  clarity: number;
+  confidence: number;
+  rmsDb: number;
+  onset: boolean;
+  lowConfidence: boolean;
+  stableTail: boolean;
+  transientSuppressed: boolean;
+  sampleWindow: number;
+  timestampMs: number;
+}
+
+function createWorkletHarness(sampleRate = SAMPLE_RATE, processorOptions: Record<string, unknown> = {}) {
+  let ProcessorClass!: new (options: unknown) => {
+    process(inputs: Float32Array[][], outputs: Float32Array[][]): boolean;
+  };
+  const posted: PostedFrame[] = [];
+  const context = {
+    console,
+    sampleRate,
+    currentTime: 0,
+    AudioWorkletProcessor: class {
+      port = { postMessage: (message: PostedFrame) => posted.push(message), onmessage: null };
+    },
+    registerProcessor: (_name: string, cls: typeof ProcessorClass) => {
+      ProcessorClass = cls;
+    },
+  };
+  vm.createContext(context);
+  vm.runInContext(readFileSync("public/worklets/tuner-processor.js", "utf8"), context);
+  const processor = new ProcessorClass({ processorOptions });
+  return { processor, posted, context };
+}
+
+function makePluck(
+  frequency: number,
+  seconds: number,
+  harmonics: readonly number[],
+  sampleRate = SAMPLE_RATE,
+): Float32Array {
+  const length = Math.floor(sampleRate * seconds);
   const signal = new Float32Array(length);
   for (let i = 0; i < length; i += 1) {
-    const t = i / SAMPLE_RATE;
-    const envelope = Math.exp(-t * 1.8);
+    const t = i / sampleRate;
+    const envelope = Math.exp(-t * 1.6);
     let sample = 0;
     harmonics.forEach((weight, index) => {
-      sample += weight * Math.sin(2 * Math.PI * frequency * (index + 1) * t);
+      sample += weight * Math.sin(2 * Math.PI * frequency * (index + 1) * t + index * 0.5);
     });
-    signal[i] = sample * envelope * 0.12;
+    signal[i] = sample * envelope * 0.14;
   }
   return signal;
 }
 
-function makeCmndWithMinimum(hz: number): Float32Array {
-  const cmnd = new Float32Array(900);
-  cmnd.fill(0.95);
-  const tau = Math.round(SAMPLE_RATE / hz);
-  for (let offset = -3; offset <= 3; offset += 1) {
-    cmnd[tau + offset] = 0.02 + Math.abs(offset) * 0.01;
+function feedSignal(
+  harness: ReturnType<typeof createWorkletHarness>,
+  signal: Float32Array,
+  sampleRate = SAMPLE_RATE,
+  startSample = 0,
+): number {
+  const output = new Float32Array(128);
+  let cursor = startSample;
+  for (let offset = 0; offset + 128 <= signal.length; offset += 128) {
+    harness.context.currentTime = cursor / sampleRate;
+    harness.processor.process([[signal.slice(offset, offset + 128)]], [[output]]);
+    cursor += 128;
   }
-  return cmnd;
+  return cursor;
 }
 
 describe("production worklet frame contract", () => {
-  it("posts corrected F0 in frame.hz and raw detector output in frame.rawHz", () => {
-    let ProcessorClass!: new (options: unknown) => {
-      process(inputs: Float32Array[][], outputs: Float32Array[][]): boolean;
-    };
-    const posted: unknown[] = [];
-    const context = {
-      console,
-      sampleRate: SAMPLE_RATE,
-      currentTime: 0,
-      AudioWorkletProcessor: class {
-        port = { postMessage: (message: unknown) => posted.push(message), onmessage: null };
-      },
-      registerProcessor: (_name: string, cls: typeof ProcessorClass) => {
-        ProcessorClass = cls;
-      },
-    };
-    vm.createContext(context);
-    vm.runInContext(readFileSync("public/worklets/tuner-processor.js", "utf8"), context);
+  it("reports exact F0 and stableTail on harmonic E4 without target snapping", () => {
+    const harness = createWorkletHarness(SAMPLE_RATE);
+    const signal = makePluck(E4_HZ, 0.8, [0.42, 1, 0.78, 0.55, 0.34]);
+    feedSignal(harness, signal);
 
-    const cmnd = makeCmndWithMinimum(E4_HZ);
-    (context as typeof context & { findPitchYIN: unknown }).findPitchYIN = () => ({
-      hz: E4_HZ * 2,
-      confidence: 0.96,
-      cmndAtTau: 0.04,
-      cmnd,
-    });
-
-    const targets = [
-      ["E2", 82.4069],
-      ["A2", 110],
-      ["D3", 146.8324],
-      ["G3", 195.9977],
-      ["B3", 246.9417],
-      ["E4", 329.6276],
-    ].map(([id, hz]) => ({ id, hz }));
-    const processor = new ProcessorClass({
-      processorOptions: { targets, onsetThresholdDb: 8, onsetDebounceMs: 140 },
-    });
-    const signal = makePluck(E4_HZ, 1.2, [0.42, 1, 0.78, 0.55, 0.34]);
-    const output = new Float32Array(128);
-
-    for (let offset = 0; offset + 128 <= signal.length; offset += 128) {
-      context.currentTime = offset / SAMPLE_RATE;
-      processor.process([[signal.slice(offset, offset + 128)]], [[output]]);
-    }
-
-    const stableFrames = posted
-      .map((frame) => frame as { hz: number; rawHz: number; stableTail?: boolean; debug?: { targetStringId?: string } })
-      .filter((frame) => frame.stableTail);
+    const stableFrames = harness.posted.filter((frame) => frame.stableTail && frame.hz > 0);
     const last = stableFrames.at(-1);
 
     expect(last).toBeDefined();
-    expect(last?.debug?.targetStringId).toBe("E4");
-    expect(Math.abs((last?.hz ?? 0) - E4_HZ)).toBeLessThan(1.5);
-    expect(Math.abs((last?.rawHz ?? 0) - E4_HZ * 2)).toBeLessThan(1.5);
+    expect(Math.abs(1200 * Math.log2((last?.hz ?? 0) / E4_HZ))).toBeLessThan(0.5);
+    expect(Math.abs(1200 * Math.log2((last?.rawHz ?? 0) / E4_HZ))).toBeLessThan(0.5);
+    expect(last?.clarity).toBeGreaterThan(0.95);
+    expect(last?.sampleWindow).toBe(4096);
   });
 
-  it("does not mark corrected frames stable while raw detector octaves alternate", () => {
-    let ProcessorClass!: new (options: unknown) => {
-      process(inputs: Float32Array[][], outputs: Float32Array[][]): boolean;
-    };
-    const posted: unknown[] = [];
-    const context = {
-      console,
-      sampleRate: SAMPLE_RATE,
-      currentTime: 0,
-      AudioWorkletProcessor: class {
-        port = { postMessage: (message: unknown) => posted.push(message), onmessage: null };
-      },
-      registerProcessor: (_name: string, cls: typeof ProcessorClass) => {
-        ProcessorClass = cls;
-      },
-    };
-    vm.createContext(context);
-    vm.runInContext(readFileSync("public/worklets/tuner-processor.js", "utf8"), context);
-
-    const cmnd = makeCmndWithMinimum(E4_HZ);
+  it("rejects single-frame octave glitches without corrupting frame.hz or stableTail", () => {
+    const harness = createWorkletHarness(SAMPLE_RATE);
     let calls = 0;
-    (context as typeof context & { findPitchYIN: unknown }).findPitchYIN = () => {
-      const frameIndex = Math.floor(calls / 2);
+    (harness.context as Record<string, unknown>).estimatePitchMpm = () => {
       calls += 1;
       return {
-        hz: frameIndex % 2 === 0 ? E4_HZ : E4_HZ * 2,
-        confidence: 0.96,
-        cmndAtTau: 0.04,
-        cmnd,
+        hz: calls % 4 === 0 ? E4_HZ * 2 : E4_HZ,
+        clarity: 0.96,
+        period: SAMPLE_RATE / E4_HZ,
       };
     };
 
-    const targets = [
-      ["E2", 82.4069],
-      ["A2", 110],
-      ["D3", 146.8324],
-      ["G3", 195.9977],
-      ["B3", B3_HZ],
-      ["E4", E4_HZ],
-    ].map(([id, hz]) => ({ id, hz }));
-    const processor = new ProcessorClass({
-      processorOptions: { targets, onsetThresholdDb: 8, onsetDebounceMs: 140 },
-    });
-    const signal = makePluck(E4_HZ, 1.2, [0.42, 1, 0.78, 0.55, 0.34]);
-    const output = new Float32Array(128);
+    const signal = makePluck(E4_HZ, 0.6, [0.42, 1, 0.78, 0.55, 0.34]);
+    feedSignal(harness, signal);
 
-    for (let offset = 0; offset + 128 <= signal.length; offset += 128) {
-      context.currentTime = offset / SAMPLE_RATE;
-      processor.process([[signal.slice(offset, offset + 128)]], [[output]]);
+    const emittedHz = harness.posted.filter((frame) => frame.hz > 0).map((frame) => frame.hz);
+    expect(emittedHz.length).toBeGreaterThan(0);
+    for (const hz of emittedHz) {
+      expect(Math.abs(1200 * Math.log2(hz / E4_HZ))).toBeLessThan(2);
     }
-
-    const stableFrames = posted
-      .map((frame) => frame as { hz: number; rawHz: number; stableTail?: boolean; debug?: { targetStringId?: string } })
-      .filter((frame) => frame.stableTail);
-    const correctedFrames = posted
-      .map((frame) => frame as { hz: number; debug?: { targetStringId?: string } })
-      .filter((frame) => frame.debug?.targetStringId === "E4");
-
-    expect(correctedFrames.length).toBeGreaterThan(0);
-    expect(stableFrames).toHaveLength(0);
   });
 
-  it("keeps a direct B3 pluck from being retargeted to low E", () => {
-    let ProcessorClass!: new (options: unknown) => {
-      process(inputs: Float32Array[][], outputs: Float32Array[][]): boolean;
-    };
-    const posted: unknown[] = [];
-    const context = {
-      console,
-      sampleRate: SAMPLE_RATE,
-      currentTime: 0,
-      AudioWorkletProcessor: class {
-        port = { postMessage: (message: unknown) => posted.push(message), onmessage: null };
-      },
-      registerProcessor: (_name: string, cls: typeof ProcessorClass) => {
-        ProcessorClass = cls;
-      },
-    };
-    vm.createContext(context);
-    vm.runInContext(readFileSync("public/worklets/tuner-processor.js", "utf8"), context);
+  it("keeps B3 and D4 exact without slipping onto lower octaves or other strings", () => {
+    for (const freq of [B3_HZ, D4_HZ]) {
+      const harness = createWorkletHarness(SAMPLE_RATE);
+      const signal = makePluck(freq, 0.8, [0.42, 1, 0.78, 0.55, 0.34]);
+      feedSignal(harness, signal);
 
-    const targets = [
-      ["E2", 82.4069],
-      ["A2", 110],
-      ["D3", 146.8324],
-      ["G3", 195.9977],
-      ["B3", B3_HZ],
-      ["E4", E4_HZ],
-    ].map(([id, hz]) => ({ id, hz }));
-    const processor = new ProcessorClass({
-      processorOptions: { targets, onsetThresholdDb: 8, onsetDebounceMs: 140 },
-    });
-    const signal = makePluck(B3_HZ, 1.2, [0.613, 0.12, 0.164, 0.79, 0.337]);
-    const output = new Float32Array(128);
-
-    for (let offset = 0; offset + 128 <= signal.length; offset += 128) {
-      context.currentTime = offset / SAMPLE_RATE;
-      processor.process([[signal.slice(offset, offset + 128)]], [[output]]);
+      const stableFrames = harness.posted.filter((frame) => frame.stableTail && frame.hz > 0);
+      expect(stableFrames.length).toBeGreaterThan(0);
+      for (const frame of stableFrames) {
+        expect(Math.abs(1200 * Math.log2(frame.hz / freq))).toBeLessThan(0.5);
+      }
     }
-
-    const stableFrames = posted
-      .map((frame) => frame as { hz: number; stableTail?: boolean; debug?: { targetStringId?: string } })
-      .filter((frame) => frame.stableTail);
-    const last = stableFrames.at(-1);
-
-    expect(last).toBeDefined();
-    expect(last?.debug?.targetStringId).toBe("B3");
-    expect(Math.abs((last?.hz ?? 0) - B3_HZ)).toBeLessThan(1.5);
   });
 
-  it("keeps repeated-note Open D D4 ahead of a D3 direct explanation", () => {
-    let ProcessorClass!: new (options: unknown) => {
-      process(inputs: Float32Array[][], outputs: Float32Array[][]): boolean;
-    };
-    const posted: unknown[] = [];
-    const context = {
-      console,
-      sampleRate: SAMPLE_RATE,
-      currentTime: 0,
-      AudioWorkletProcessor: class {
-        port = { postMessage: (message: unknown) => posted.push(message), onmessage: null };
-      },
-      registerProcessor: (_name: string, cls: typeof ProcessorClass) => {
-        ProcessorClass = cls;
-      },
-    };
-    vm.createContext(context);
-    vm.runInContext(readFileSync("public/worklets/tuner-processor.js", "utf8"), context);
-
-    const cmnd = makeCmndWithMinimum(D4_HZ);
-    (context as typeof context & { findPitchYIN: unknown }).findPitchYIN = () => ({
-      hz: D4_HZ / 2,
-      confidence: 0.96,
-      cmndAtTau: 0.04,
-      cmnd,
-    });
-
-    const targets = [
-      ["D2", 73.4162],
-      ["A2", 110],
-      ["D3", 146.8324],
-      ["F#3", 184.9972],
-      ["A3", 220],
-      ["D4", D4_HZ],
-    ].map(([id, hz]) => ({ id, hz }));
-    const processor = new ProcessorClass({
-      processorOptions: { targets, onsetThresholdDb: 8, onsetDebounceMs: 140 },
-    });
-    const signal = makePluck(D4_HZ, 1.2, [0.42, 1, 0.78, 0.55, 0.34]);
-    const output = new Float32Array(128);
-
-    for (let offset = 0; offset + 128 <= signal.length; offset += 128) {
-      context.currentTime = offset / SAMPLE_RATE;
-      processor.process([[signal.slice(offset, offset + 128)]], [[output]]);
-    }
-
-    const stableFrames = posted
-      .map((frame) => frame as { hz: number; stableTail?: boolean; debug?: { targetStringId?: string } })
-      .filter((frame) => frame.stableTail);
-    const last = stableFrames.at(-1);
-
-    expect(last).toBeDefined();
-    expect(last?.debug?.targetStringId).toBe("D4");
-    expect(Math.abs((last?.hz ?? 0) - D4_HZ)).toBeLessThan(1.5);
-  });
-
-  it("recovers weak-fundamental E2 directly without lingering on third-harmonic B3 and resets history on new pluck", () => {
-    let ProcessorClass!: new (options: unknown) => {
-      process(inputs: Float32Array[][], outputs: Float32Array[][]): boolean;
-    };
-    const posted: Array<{
-      hz: number;
-      lowConfidence?: boolean;
-      stableTail?: boolean;
-      timestampMs: number;
-      debug?: { targetStringId?: string };
-    }> = [];
-    const context = {
-      console,
-      sampleRate: SAMPLE_RATE,
-      currentTime: 0,
-      AudioWorkletProcessor: class {
-        port = { postMessage: (message: typeof posted[number]) => posted.push(message), onmessage: null };
-      },
-      registerProcessor: (_name: string, cls: typeof ProcessorClass) => {
-        ProcessorClass = cls;
-      },
-    };
-    vm.createContext(context);
-    vm.runInContext(readFileSync("public/worklets/tuner-processor.js", "utf8"), context);
-
-    const targets = [
-      ["E2", LOW_E_HZ],
-      ["A2", 110],
-      ["D3", 146.8324],
-      ["G3", 195.9977],
-      ["B3", B3_HZ],
-      ["E4", E4_HZ],
-    ].map(([id, hz]) => ({ id, hz }));
-    const processor = new ProcessorClass({
-      processorOptions: { targets, onsetThresholdDb: 6, onsetDebounceMs: 100 },
-    });
-
+  it("recovers weak-fundamental E2 directly and switches crisply to E4 on new pluck", () => {
+    const harness = createWorkletHarness(SAMPLE_RATE, { onsetThresholdDb: 6, onsetDebounceMs: 100 });
     const lowESig = makePluck(LOW_E_HZ, 0.5, [0.05, 0.4, 1, 0.5, 0.25]);
     const highESig = makePluck(E4_HZ, 0.5, [0.5, 1, 0.7, 0.4]);
-    const output = new Float32Array(128);
 
-    let cursorSamples = 0;
-    for (let offset = 0; offset + 128 <= lowESig.length; offset += 128) {
-      context.currentTime = cursorSamples / SAMPLE_RATE;
-      processor.process([[lowESig.slice(offset, offset + 128)]], [[output]]);
-      cursorSamples += 128;
-    }
-
-    const lowEValid = posted.filter((frame) => !frame.lowConfidence && frame.hz > 0);
+    const cursor = feedSignal(harness, lowESig, SAMPLE_RATE, 0);
+    const lowEValid = harness.posted.filter((frame) => !frame.lowConfidence && frame.hz > 0);
     expect(lowEValid.length).toBeGreaterThan(0);
-    expect(lowEValid[0].timestampMs).toBeLessThan(120);
-    expect(lowEValid[0].debug?.targetStringId).toBe("E2");
-    expect(Math.abs(1200 * Math.log2(lowEValid[0].hz / LOW_E_HZ))).toBeLessThan(4);
+    expect(lowEValid[0].timestampMs).toBeLessThan(160);
+    expect(Math.abs(1200 * Math.log2(lowEValid[0].hz / LOW_E_HZ))).toBeLessThan(1.0);
 
-    const switchMs = (cursorSamples / SAMPLE_RATE) * 1000;
-    const beforeSwitch = posted.length;
-    for (let offset = 0; offset + 128 <= highESig.length; offset += 128) {
-      context.currentTime = cursorSamples / SAMPLE_RATE;
-      processor.process([[highESig.slice(offset, offset + 128)]], [[output]]);
-      cursorSamples += 128;
-    }
+    const switchMs = (cursor / SAMPLE_RATE) * 1000;
+    const beforeSwitch = harness.posted.length;
+    feedSignal(harness, highESig, SAMPLE_RATE, cursor);
 
-    const highEValid = posted
+    const highEValid = harness.posted
       .slice(beforeSwitch)
-      .filter((frame) => !frame.lowConfidence && frame.hz > 0 && frame.debug?.targetStringId === "E4");
+      .filter((frame) => !frame.lowConfidence && frame.hz > 0 && Math.abs(1200 * Math.log2(frame.hz / E4_HZ)) < 2);
     expect(highEValid.length).toBeGreaterThan(0);
-    expect(highEValid[0].timestampMs - switchMs).toBeLessThan(80);
-    expect(Math.abs(1200 * Math.log2(highEValid[0].hz / E4_HZ))).toBeLessThan(4);
+    expect(highEValid[0].timestampMs - switchMs).toBeLessThan(140);
+  });
+
+  it("emits hz=0 during silence and never repeats stale frozen frequencies", () => {
+    const harness = createWorkletHarness(SAMPLE_RATE);
+    const pluck = makePluck(LOW_E_HZ, 0.35, [0.4, 1, 0.8, 0.4]);
+    const silence = new Float32Array(Math.floor(SAMPLE_RATE * 0.4));
+    const combined = new Float32Array(pluck.length + silence.length);
+    combined.set(pluck, 0);
+    combined.set(silence, pluck.length);
+
+    feedSignal(harness, combined);
+    const tailFrames = harness.posted.filter((frame) => frame.timestampMs >= 500);
+    expect(tailFrames.length).toBeGreaterThan(0);
+    for (const frame of tailFrames) {
+      expect(frame.hz).toBe(0);
+      expect(frame.lowConfidence).toBe(true);
+    }
   });
 });

@@ -1,7 +1,7 @@
-export const TRANSIENT_SUPPRESS_MS = 60;
-export const STABLE_TAIL_CENTS = 12;
+export const TRANSIENT_SUPPRESS_MS = 50;
+export const STABLE_TAIL_CENTS = 10;
 export const STABLE_TAIL_FRAMES = 3;
-export const LOW_CONFIDENCE_THRESHOLD = 0.6;
+export const LOW_CONFIDENCE_THRESHOLD = 0.78;
 
 export function isTransientSuppressed(nowMs: number, lastOnsetMs: number): boolean {
   return nowMs - lastOnsetMs < TRANSIENT_SUPPRESS_MS;

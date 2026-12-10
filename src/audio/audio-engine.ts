@@ -62,6 +62,9 @@ export class AudioEngine {
   private silentGain: GainNode | null = null;
   private stream: MediaStream | null = null;
   private generation = 0;
+  private currentTargets: AnalysisTarget[] = [];
+  private currentOptions: TargetConfigOptions = {};
+  private targetConfigVersion = 0;
   private readonly listeners = new Set<FrameListener>();
   private readonly healthListeners = new Set<HealthListener>();
   private readonly version: VersionInfo;
@@ -120,6 +123,9 @@ export class AudioEngine {
 
   async start(targets: AnalysisTarget[], options: TargetConfigOptions = {}): Promise<void> {
     assertAudioSupport();
+    const startConfigVersion = this.targetConfigVersion;
+    this.currentTargets = targets;
+    this.currentOptions = { ...options };
     let context = this.context;
     if (!context) {
       try {
@@ -150,9 +156,9 @@ export class AudioEngine {
         processorOptions: {
           onsetThresholdDb: 6,
           onsetDebounceMs: 100,
-          targets,
-          manualTargetHz: options.manualTargetHz ?? null,
-          chromatic: options.chromatic ?? false,
+          targets: this.currentTargets,
+          manualTargetHz: this.currentOptions.manualTargetHz ?? null,
+          chromatic: this.currentOptions.chromatic ?? false,
           generation: this.generation,
           ...rangeToBounds(this.instrument.analysis?.rangeHz),
         },
@@ -192,10 +198,17 @@ export class AudioEngine {
       this.sourceNode = context.createMediaStreamSource(stream);
       this.sourceNode.connect(this.processor);
     }
-    this.setTargets(targets, options);
+    if (this.targetConfigVersion === startConfigVersion) {
+      this.setTargets(targets, options);
+    } else {
+      this.setTargets(this.currentTargets, this.currentOptions);
+    }
   }
 
   setTargets(targets: AnalysisTarget[], options: TargetConfigOptions = {}): void {
+    this.targetConfigVersion += 1;
+    this.currentTargets = targets;
+    this.currentOptions = { ...options };
     this.generation += 1;
     this.processor?.port.postMessage({
       type: "config",

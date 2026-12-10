@@ -228,6 +228,9 @@ button {
   gap: 4px;
   padding: 8px;
   width: min(220px, calc(100vw - 32px));
+  max-height: calc(100dvh - max(18px, env(safe-area-inset-top)) - 72px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
   border-radius: 18px;
   background: rgba(20, 15, 13, 0.88);
   border: 1px solid rgba(234, 214, 178, 0.14);

@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { resolve } from "node:path";
 import { performance as nodePerf } from "node:perf_hooks";
@@ -33,9 +33,32 @@ interface ReleaseManifest {
 let releaseManifest: ReleaseManifest;
 let shippedWorkletCode: string;
 
+function latestSourceMtimeMs(paths: string[]): number {
+  let latest = 0;
+  const walk = (p: string): void => {
+    if (!existsSync(p)) return;
+    const st = statSync(p);
+    if (st.isDirectory()) {
+      for (const entry of readdirSync(p)) {
+        walk(resolve(p, entry));
+      }
+    } else if (st.mtimeMs > latest) {
+      latest = st.mtimeMs;
+    }
+  };
+  for (const rel of paths) {
+    walk(resolve(ROOT, rel));
+  }
+  return latest;
+}
+
 beforeAll(() => {
   const manifestPath = resolve(ROOT, "dist/release-manifest.json");
-  if (!existsSync(manifestPath)) {
+  const needsBuild =
+    !existsSync(manifestPath) ||
+    statSync(manifestPath).mtimeMs <
+      latestSourceMtimeMs(["src", "public", "scripts/build-meta.mjs", "vite.config.ts", "package.json"]);
+  if (needsBuild) {
     execFileSync("npm", ["run", "build"], { cwd: ROOT, stdio: "pipe" });
   }
   releaseManifest = JSON.parse(readFileSync(manifestPath, "utf8")) as ReleaseManifest;
@@ -601,6 +624,17 @@ describe("brutal real-guitar E2E against shipped bundled worklet", () => {
       const afterPluck = trace.filter((p) => p.tMs >= 650 && p.activeStringId === "E2" && p.cents !== null);
       expect(beforePluck.length).toBe(0);
       expect(afterPluck.length).toBeGreaterThan(20);
+
+      // Quiet D3 near 150 Hz (~-50 dBFS) without 50/100 Hz mains energy must NOT be suppressed as mains hum.
+      const quietD3 = new Float32Array(Math.floor(sr * 0.9));
+      for (let i = 0; i < quietD3.length; i += 1) {
+        const t = i / sr;
+        const env = 0.0045 * Math.exp(-t * 0.6);
+        quietD3[i] = env * (Math.sin(2 * Math.PI * 149.8 * t) + 0.35 * Math.sin(2 * Math.PI * 299.6 * t));
+      }
+      const quietTrace = runShippedPipeline(quietD3, sr);
+      const quietHits = quietTrace.filter((p) => p.activeStringId === "D3" && p.cents !== null);
+      expect(quietHits.length, `quiet D3 @ ${sr}`).toBeGreaterThan(10);
     }
   });
 
@@ -782,7 +816,7 @@ describe("brutal real-guitar E2E against shipped bundled worklet", () => {
     expect(chromSettled.at(-1)!.activeLabel).toBe("F#3");
     expect(Math.abs((chromSettled.at(-1)!.cents ?? 0) - 12)).toBeLessThan(1.0);
 
-    // Worklet CPU benchmark: must average well under 1.0 ms per 20 ms hop!
+    // Worklet CPU benchmark: warm up V8 JIT for 0.3s, then measure steady-state ms/hop (< 1.0 ms).
     const { processor, posted } = instantiateShippedWorklet(48_000, {
       targets: STANDARD_E.strings.map((s) => ({ id: s.id, hz: s.hz })),
     });
@@ -791,6 +825,11 @@ describe("brutal real-guitar E2E against shipped bundled worklet", () => {
       stiffnessB: 0.0001,
     });
     const out = new Float32Array(128);
+    const warmupSamples = Math.floor(48_000 * 0.3);
+    for (let o = 0; o + 128 <= warmupSamples; o += 128) {
+      processor.process([[benchSig.subarray(o, o + 128)]], [[out]]);
+    }
+    posted.length = 0;
     const t0 = nodePerf.now();
     for (let o = 0; o + 128 <= benchSig.length; o += 128) {
       processor.process([[benchSig.subarray(o, o + 128)]], [[out]]);

@@ -63,7 +63,11 @@ async function networkFirstNavigation(request, pathname, cacheName) {
   try {
     const response = await fetch(request);
     if (response && response.ok && response.type === "basic") {
-      await cache.put(pathname.startsWith("/app") ? "/app/" : "/", response.clone());
+      if (pathname === "/app/" || pathname === "/app/index.html") {
+        await cache.put("/app/", response.clone());
+      } else if (pathname === "/" || pathname === "/index.html") {
+        await cache.put("/", response.clone());
+      }
     }
     return response;
   } catch {

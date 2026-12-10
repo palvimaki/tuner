@@ -38,18 +38,41 @@ function getHannWindowedSignal(signal: Float32Array): Float64Array {
   return cachedHannSignal;
 }
 
-function goertzelPower(windowed: Float64Array, sampleRate: number, freqHz: number): number {
+function goertzelTripletPower(
+  windowed: Float64Array,
+  sampleRate: number,
+  f0: number,
+  f1: number,
+  f2: number,
+): [number, number, number] {
   const n = windowed.length;
-  const w = (2 * Math.PI * freqHz) / sampleRate;
-  const coeff = 2 * Math.cos(w);
-  let s1 = 0;
-  let s2 = 0;
+  const twoPiOverFs = (2 * Math.PI) / sampleRate;
+  const c0 = 2 * Math.cos(twoPiOverFs * f0);
+  const c1 = 2 * Math.cos(twoPiOverFs * f1);
+  const c2 = 2 * Math.cos(twoPiOverFs * f2);
+  let s10 = 0;
+  let s20 = 0;
+  let s11 = 0;
+  let s21 = 0;
+  let s12 = 0;
+  let s22 = 0;
   for (let i = 0; i < n; i += 1) {
-    const s0 = windowed[i] + coeff * s1 - s2;
-    s2 = s1;
-    s1 = s0;
+    const x = windowed[i];
+    const t0 = x + c0 * s10 - s20;
+    s20 = s10;
+    s10 = t0;
+    const t1 = x + c1 * s11 - s21;
+    s21 = s11;
+    s11 = t1;
+    const t2 = x + c2 * s12 - s22;
+    s22 = s12;
+    s12 = t2;
   }
-  return s1 * s1 + s2 * s2 - coeff * s1 * s2;
+  return [
+    s10 * s10 + s20 * s20 - c0 * s10 * s20,
+    s11 * s11 + s21 * s21 - c1 * s11 * s21,
+    s12 * s12 + s22 * s22 - c2 * s12 * s22,
+  ];
 }
 
 function refineFrequencyWithHannHarmonics(
@@ -59,27 +82,29 @@ function refineFrequencyWithHannHarmonics(
   harmonicPowers: readonly number[],
   harmonicSnrDbs: readonly number[],
   currentB: number,
+  needBEstimate: boolean,
 ): { hz: number; estimatedB: number | null } {
   // Isolate individual harmonics with a narrow Hann mainlobe (first null at 2*Fs/N = 23.4 Hz)
   // so adjacent-string sympathetic bleed cannot pull the time-domain NSDF autocorrelation slope.
   const windowed = getHannWindowedSignal(signal);
   const items: Array<{ k: number; est: number; weight: number }> = [];
-  const maxK = Math.min(5, harmonicPowers.length);
+  const maxK = Math.min(needBEstimate ? 5 : 4, harmonicPowers.length);
   let maxPower = 0;
   for (let idx = 0; idx < maxK; idx += 1) {
     if (harmonicPowers[idx] > maxPower) maxPower = harmonicPowers[idx];
   }
   const minHarmonicPower = maxPower * 0.03;
+  const strongThreshold = maxPower * 0.12;
+  let strongLowCount = 0;
 
   for (let idx = 0; idx < maxK; idx += 1) {
+    if (!needBEstimate && idx >= 3 && strongLowCount >= 2) break;
     if (harmonicSnrDbs[idx] < 14 || harmonicPowers[idx] < minHarmonicPower) continue;
     const k = idx + 1;
     const f0 = k * nsdfHz;
     if (f0 >= sampleRate * 0.4) break;
     const df = Math.max(1.2, f0 * 0.01);
-    const p0 = goertzelPower(windowed, sampleRate, f0 - df);
-    const p1 = goertzelPower(windowed, sampleRate, f0);
-    const p2 = goertzelPower(windowed, sampleRate, f0 + df);
+    const [p0, p1, p2] = goertzelTripletPower(windowed, sampleRate, f0 - df, f0, f0 + df);
     if (p0 <= 0 || p1 <= 0 || p2 <= 0) continue;
     const y0 = Math.log(p0);
     const y1 = Math.log(p1);
@@ -92,6 +117,9 @@ function refineFrequencyWithHannHarmonics(
     if (centsAbs(estF0, nsdfHz) <= 18) {
       const snrCap = Math.min(400, 10 ** (harmonicSnrDbs[idx] / 10));
       items.push({ k, est: estF0, weight: harmonicPowers[idx] * k * Math.sqrt(snrCap) });
+      if (k <= 3 && harmonicPowers[idx] >= strongThreshold) {
+        strongLowCount += 1;
+      }
     }
   }
 
@@ -99,7 +127,7 @@ function refineFrequencyWithHannHarmonics(
 
   // Estimate string stiffness B smoothly from >= 3 clean harmonics when well-conditioned.
   let estimatedB: number | null = null;
-  if (items.length >= 3) {
+  if (needBEstimate && items.length >= 3) {
     let sw = 0;
     let sx = 0;
     let sy = 0;
@@ -145,7 +173,6 @@ function refineFrequencyWithHannHarmonics(
   const useB = currentB;
   // Use maxPower * 0.03 for B estimation, and only strong harmonics (>= 12% of max power)
   // for the 1-parameter fundamental average so HPF-attenuated noisy fundamentals do not add jitter.
-  const strongThreshold = maxPower * 0.12;
   const strongLow3 = items.filter((item) => item.k <= 3 && item.weight > 0 && harmonicPowers[item.k - 1] >= strongThreshold);
   const low3 = strongLow3.length >= 2 ? strongLow3 : items.filter((item) => item.k <= 3);
   const selected = low3.length >= 2 ? low3 : items.filter((item) => item.k <= 4);
@@ -421,8 +448,10 @@ function isColdStationaryMainsHum(
     if (!onMainsPeak) return false;
 
     let mainsPower = 0;
+    let baseMainsPower = 0;
     const countedBins = new Uint8Array(maxBin + 1);
-    for (const f of freqs) {
+    for (let idx = 0; idx < freqs.length; idx += 1) {
+      const f = freqs[idx];
       const center = Math.round(f / df);
       const lo = Math.max(minBin, center - 2);
       const hi = Math.min(maxBin, center + 2);
@@ -430,10 +459,15 @@ function isColdStationaryMainsHum(
         if (!countedBins[b]) {
           countedBins[b] = 1;
           mainsPower += power[b];
+          // Require fundamental (50/60 Hz) or 2nd harmonic (100/120 Hz) mains presence
+          // so a quiet guitar D3 near 150 Hz without 50/100 Hz hum is never suppressed.
+          if (idx < 2) {
+            baseMainsPower += power[b];
+          }
         }
       }
     }
-    return mainsPower / totalPower >= 0.88;
+    return mainsPower / totalPower >= 0.88 && baseMainsPower / Math.max(mainsPower, 1e-14) >= 0.1;
   };
 
   return checkFamily(MAINS_FREQS_50) || checkFamily(MAINS_FREQS_60);
@@ -992,6 +1026,7 @@ export class HarmonicPitchAnalyzer {
       chosen.harmonicPowers,
       chosen.harmonicSnrDbs,
       this.smoothedB,
+      this.bCount < 8,
     );
     const isSteadyForB =
       this.lastTrackedHz > 0 && centsAbs(refined.hz, this.lastTrackedHz) <= 8.0;

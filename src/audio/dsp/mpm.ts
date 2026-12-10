@@ -154,7 +154,7 @@ export function computeBlackmanPowerSpectrum(input: ArrayLike<number>): {
   while (fftSize < n) fftSize <<= 1;
 
   const plan = getFftPlan(fftSize);
-  const { specRe, specIm, blackman, powerSpectrum } = plan;
+  const { blackman, powerSpectrum, cos, sin } = plan;
 
   let mean = 0;
   for (let i = 0; i < n; i += 1) {
@@ -162,22 +162,67 @@ export function computeBlackmanPowerSpectrum(input: ArrayLike<number>): {
   }
   mean /= Math.max(1, n);
 
+  const half = fftSize >> 1;
+  if (half < 2) {
+    const v = ((input[0] ?? 0) - mean) * blackman[0];
+    powerSpectrum[0] = (v * v) / (fftSize * fftSize);
+    return { power: powerSpectrum, fftSize };
+  }
+
+  // Real-valued FFT via half-size complex FFT (packs even samples in re, odd in im).
+  const halfPlan = getFftPlan(half);
+  const { specRe, specIm } = halfPlan;
   specRe.fill(0);
   specIm.fill(0);
-  for (let i = 0; i < n; i += 1) {
-    specRe[i] = ((input[i] ?? 0) - mean) * blackman[i];
+  for (let i = 0; i < half; i += 1) {
+    const eIdx = i << 1;
+    const oIdx = eIdx + 1;
+    if (eIdx < n) specRe[i] = ((input[eIdx] ?? 0) - mean) * blackman[eIdx];
+    if (oIdx < n) specIm[i] = ((input[oIdx] ?? 0) - mean) * blackman[oIdx];
   }
 
-  fftInPlace(specRe, specIm, plan);
+  fftInPlace(specRe, specIm, halfPlan);
 
-  const half = fftSize >> 1;
   const invN2 = 1 / (fftSize * fftSize);
-  powerSpectrum[0] = (specRe[0] * specRe[0] + specIm[0] * specIm[0]) * invN2;
-  for (let k = 1; k < half; k += 1) {
-    const mag2 = specRe[k] * specRe[k] + specIm[k] * specIm[k];
-    powerSpectrum[k] = 2 * mag2 * invN2;
+  const z0r = specRe[0];
+  const z0i = specIm[0];
+  const dc = z0r + z0i;
+  const nyq = z0r - z0i;
+  powerSpectrum[0] = dc * dc * invN2;
+  powerSpectrum[half] = nyq * nyq * invN2;
+
+  const quarter = half >> 1;
+  for (let k = 1; k < quarter; k += 1) {
+    const j = half - k;
+    const rk = specRe[k];
+    const ik = specIm[k];
+    const rj = specRe[j];
+    const ij = specIm[j];
+
+    const evenRe = 0.5 * (rk + rj);
+    const evenIm = 0.5 * (ik - ij);
+    const oddRe = 0.5 * (ik + ij);
+    const oddIm = 0.5 * (rj - rk);
+
+    const wr = cos[k];
+    const wi = sin[k];
+    const tr = wr * oddRe - wi * oddIm;
+    const ti = wr * oddIm + wi * oddRe;
+
+    const xkRe = evenRe + tr;
+    const xkIm = evenIm + ti;
+    powerSpectrum[k] = 2 * (xkRe * xkRe + xkIm * xkIm) * invN2;
+
+    const xjRe = evenRe - tr;
+    const xjIm = ti - evenIm;
+    powerSpectrum[j] = 2 * (xjRe * xjRe + xjIm * xjIm) * invN2;
   }
-  powerSpectrum[half] = (specRe[half] * specRe[half] + specIm[half] * specIm[half]) * invN2;
+
+  if (quarter > 0) {
+    const rq = specRe[quarter];
+    const iq = specIm[quarter];
+    powerSpectrum[quarter] = 2 * (rq * rq + iq * iq) * invN2;
+  }
 
   return { power: powerSpectrum, fftSize };
 }

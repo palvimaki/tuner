@@ -268,8 +268,15 @@ export async function bootstrapApp(root: HTMLElement): Promise<void> {
     if (watchdogId !== null || typeof window.setInterval !== "function") return;
     watchdogId = window.setInterval(() => {
       const nowMs = performance.now();
+      const prevManualId = state.manualTargetStringId;
       if (expireStaleReadings(state, preset, nowMs)) {
         syncUi(nowMs);
+        if (state.manualTargetStringId !== prevManualId) {
+          engine.setTargets(targetsForPreset(preset), {
+            manualTargetHz: manualTargetHzFor(preset, state.manualTargetStringId),
+            chromatic: preset.isChromatic === true,
+          });
+        }
       }
     }, STALE_WATCHDOG_INTERVAL_MS);
   };
@@ -285,9 +292,11 @@ export async function bootstrapApp(root: HTMLElement): Promise<void> {
     const renderState = syncUi(nowMs);
     if (debugOverlay) {
       const drawn =
-        typeof renderer.getLastDrawnTelemetry === "function"
-          ? renderer.getLastDrawnTelemetry()
-          : null;
+        typeof renderer.renderAt === "function"
+          ? renderer.renderAt(nowMs)
+          : typeof renderer.getLastDrawnTelemetry === "function"
+            ? renderer.getLastDrawnTelemetry()
+            : null;
       const lockState = renderState.meter?.liveLocked
         ? "locked"
         : (renderState.meter?.lockProgress ?? 0) > 0

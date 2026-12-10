@@ -12,6 +12,8 @@ function makeFrame(hz: number, overrides: Partial<AnalysisFrame> = {}): Analysis
   return {
     hz,
     clarity: 0.96,
+    voiced: hz > 0,
+    status: hz > 0 ? "voiced" : "unvoiced",
     rmsDb: -18,
     shortRmsDb: -18,
     slowRmsDb: -32,
@@ -24,51 +26,76 @@ function makeFrame(hz: number, overrides: Partial<AnalysisFrame> = {}): Analysis
   };
 }
 
+function feedSteadyFrames(
+  state: ReturnType<typeof createInitialState>,
+  preset: (typeof guitarPresets)[number],
+  hzFn: (step: number) => number,
+  startMs: number,
+  durationMs: number,
+  stepMs = 20,
+) {
+  let lockedStringId: string | null = null;
+  let completed = false;
+  let step = 0;
+  for (let t = startMs; t <= startMs + durationMs; t += stepMs) {
+    const effect = applyAnalysisFrame(state, makeFrame(hzFn(step)), preset, t);
+    if (effect.lockedStringId) lockedStringId = effect.lockedStringId;
+    if (effect.completed) completed = true;
+    step += 1;
+  }
+  return { lockedStringId, completed };
+}
+
 describe("session lock and completion", () => {
-  it("locks a string after sustained in-tune frames", () => {
+  it("locks a string after 500 ms of continuous in-tune frames", () => {
     const preset = guitarPresets[0];
     const state = createInitialState(preset);
     state.activeStringId = "E2";
     state.mode = "latched";
 
-    let effect = applyAnalysisFrame(state, makeFrame(82.4069), preset, 0);
-    expect(effect.lockedStringId).toBeNull();
+    const before500 = feedSteadyFrames(state, preset, () => 82.4069, 0, 480);
+    expect(before500.lockedStringId).toBeNull();
+    expect(state.strings.E2.liveLocked).toBe(false);
 
-    effect = applyAnalysisFrame(state, makeFrame(82.4069), preset, 600);
-    expect(effect.lockedStringId).toBe("E2");
+    const after500 = applyAnalysisFrame(state, makeFrame(82.4069), preset, 500);
+    expect(after500.lockedStringId).toBe("E2");
+    expect(state.strings.E2.liveLocked).toBe(true);
     expect(state.strings.E2.lockedInThisSession).toBe(true);
   });
 
-  it("keeps the lock timer through small realistic pitch jitter", () => {
+  it("keeps the lock timer through small realistic pitch jitter within +/-3 cents", () => {
     const preset = guitarPresets[0];
     const state = createInitialState(preset);
     state.activeStringId = "E4";
     state.mode = "latched";
     const targetHz = 329.6276;
 
-    applyAnalysisFrame(state, makeFrame(hzAtCents(targetHz, 0)), preset, 0);
-    const effect = applyAnalysisFrame(state, makeFrame(hzAtCents(targetHz, 3.0)), preset, 600);
+    const result = feedSteadyFrames(
+      state,
+      preset,
+      (step) => hzAtCents(targetHz, step % 2 === 0 ? -1.5 : 2.2),
+      0,
+      540,
+    );
 
-    expect(effect.lockedStringId).toBe("E4");
+    expect(result.lockedStringId).toBe("E4");
     expect(state.strings.E4.lockedInThisSession).toBe(true);
   });
 
-  it("lets low E settle within its 6-cent tolerance and rejects 8 cents off", () => {
+  it("uses +/-4 cents lock tolerance for low E2/A2 and rejects 5 cents off", () => {
     const preset = guitarPresets[0];
     const targetHz = 82.4069;
 
     const okState = createInitialState(preset);
     okState.activeStringId = "E2";
     okState.mode = "latched";
-    applyAnalysisFrame(okState, makeFrame(hzAtCents(targetHz, 5.0)), preset, 0);
-    const locked = applyAnalysisFrame(okState, makeFrame(hzAtCents(targetHz, 4.8)), preset, 550);
+    const locked = feedSteadyFrames(okState, preset, () => hzAtCents(targetHz, 3.6), 0, 540);
     expect(locked.lockedStringId).toBe("E2");
 
     const farState = createInitialState(preset);
     farState.activeStringId = "E2";
     farState.mode = "latched";
-    applyAnalysisFrame(farState, makeFrame(hzAtCents(targetHz, 8.2)), preset, 0);
-    const rejected = applyAnalysisFrame(farState, makeFrame(hzAtCents(targetHz, 8.0)), preset, 560);
+    const rejected = feedSteadyFrames(farState, preset, () => hzAtCents(targetHz, 5.2), 0, 560);
     expect(rejected.lockedStringId).toBeNull();
     expect(farState.strings.E2.lockedInThisSession).toBe(false);
   });
@@ -80,37 +107,44 @@ describe("session lock and completion", () => {
     state.mode = "latched";
     const targetHz = 82.4069;
 
-    applyAnalysisFrame(state, makeFrame(targetHz), preset, 0);
-    applyAnalysisFrame(state, makeFrame(targetHz), preset, 600);
+    feedSteadyFrames(state, preset, () => targetHz, 0, 540);
     expect(state.strings.E2.lockedInThisSession).toBe(true);
+    expect(state.strings.E2.liveLocked).toBe(true);
 
-    // Detune E2 to +20 cents across a few frames so smoothed cents clearly leaves tolerance.
     for (let i = 0; i < 6; i += 1) {
-      applyAnalysisFrame(state, makeFrame(hzAtCents(targetHz, 20)), preset, 650 + i * 25);
+      applyAnalysisFrame(state, makeFrame(hzAtCents(targetHz, 20)), preset, 560 + i * 20);
     }
 
+    expect(state.strings.E2.liveLocked).toBe(false);
     expect(state.strings.E2.lockedInThisSession).toBe(false);
     expect(state.strings.E2.lockStartedMs).toBeNull();
     expect(state.strings.E2.cents ?? 0).toBeGreaterThan(15);
   });
 
-  it("uses a slightly wider in-tune window for the B string and tighter for high E", () => {
+  it("never carries lock dwell across an unvoiced silence gap", () => {
     const preset = guitarPresets[0];
-    const bState = createInitialState(preset);
-    bState.activeStringId = "B3";
-    bState.mode = "latched";
-    const bHz = 246.9417;
-    applyAnalysisFrame(bState, makeFrame(hzAtCents(bHz, 4.3)), preset, 0);
-    const bEffect = applyAnalysisFrame(bState, makeFrame(hzAtCents(bHz, 4.2)), preset, 560);
-    expect(bEffect.lockedStringId).toBe("B3");
+    const state = createInitialState(preset);
+    state.activeStringId = "E2";
+    state.mode = "latched";
 
-    const eState = createInitialState(preset);
-    eState.activeStringId = "E4";
-    eState.mode = "latched";
-    const eHz = 329.6276;
-    applyAnalysisFrame(eState, makeFrame(hzAtCents(eHz, 4.8)), preset, 0);
-    const eEffect = applyAnalysisFrame(eState, makeFrame(hzAtCents(eHz, 4.6)), preset, 560);
-    expect(eEffect.lockedStringId).toBeNull();
+    feedSteadyFrames(state, preset, () => 82.4069, 100, 260);
+    expect(state.strings.E2.lockStartedMs).toBe(100);
+
+    // Unvoiced gap at 400 ms must reset lockStartedMs immediately.
+    applyAnalysisFrame(
+      state,
+      makeFrame(0, { voiced: false, status: "unvoiced", clarity: 0, rmsDb: -75 }),
+      preset,
+      400,
+    );
+    expect(state.strings.E2.lockStartedMs).toBeNull();
+    expect(state.strings.E2.cents).toBeNull();
+
+    // Resuming at 650 ms must start a brand-new 500 ms dwell (NOT lock immediately!).
+    const effect = applyAnalysisFrame(state, makeFrame(82.4069), preset, 650);
+    expect(effect.lockedStringId).toBeNull();
+    expect(state.strings.E2.liveLocked).toBe(false);
+    expect(state.strings.E2.lockStartedMs).toBe(650);
   });
 
   it("requires consecutive stable in-tolerance frames and rejects transient or unstable frames", () => {
@@ -120,19 +154,21 @@ describe("session lock and completion", () => {
     state.mode = "latched";
     const targetHz = 329.6276;
 
-    // Transient frame never starts lock timer.
-    applyAnalysisFrame(state, makeFrame(targetHz, { onset: true, transientSuppressed: true }), preset, 0);
+    applyAnalysisFrame(
+      state,
+      makeFrame(targetHz, { onset: true, transientSuppressed: true, voiced: false, status: "transient" }),
+      preset,
+      0,
+    );
     expect(state.strings.E4.lockStartedMs).toBeNull();
 
-    // Unstable tail never starts lock timer.
-    applyAnalysisFrame(state, makeFrame(targetHz, { stableTail: false }), preset, 100);
-    applyAnalysisFrame(state, makeFrame(targetHz, { stableTail: false }), preset, 800);
+    for (let t = 20; t <= 600; t += 20) {
+      applyAnalysisFrame(state, makeFrame(targetHz, { stableTail: false }), preset, t);
+    }
     expect(state.strings.E4.lockedInThisSession).toBe(false);
 
-    // Single stable frame is not enough; second frame past TUNE_LOCK_MS locks.
-    expect(applyAnalysisFrame(state, makeFrame(targetHz), preset, 1_000).lockedStringId).toBeNull();
-    expect(applyAnalysisFrame(state, makeFrame(targetHz), preset, 1_200).lockedStringId).toBeNull();
-    expect(applyAnalysisFrame(state, makeFrame(targetHz), preset, 1_600).lockedStringId).toBe("E4");
+    const locked = feedSteadyFrames(state, preset, () => targetHz, 620, 520);
+    expect(locked.lockedStringId).toBe("E4");
   });
 
   it("keeps manual target fixed and does not lock an uncorrected octave harmonic", () => {
@@ -140,11 +176,10 @@ describe("session lock and completion", () => {
     const state = createInitialState(preset);
     setManualTarget(state, preset, "E4", 0);
 
-    applyAnalysisFrame(state, makeFrame(659.255), preset, 100);
-    const effect = applyAnalysisFrame(state, makeFrame(659.255), preset, 900);
+    const result = feedSteadyFrames(state, preset, () => 659.255, 100, 600);
 
     expect(state.activeStringId).toBe("E4");
-    expect(effect.lockedStringId).toBeNull();
+    expect(result.lockedStringId).toBeNull();
     expect(state.strings.E4.lockedInThisSession).toBe(false);
     expect(Math.abs(state.strings.E4.cents ?? 0)).toBeGreaterThan(1_100);
   });
@@ -156,7 +191,12 @@ describe("session lock and completion", () => {
     state.mode = "latched";
     state.lastGoodFrameAtMs = 0;
 
-    applyAnalysisFrame(state, makeFrame(0, { clarity: 0.2, rmsDb: -75 }), preset, 1_000);
+    applyAnalysisFrame(
+      state,
+      makeFrame(0, { clarity: 0.2, rmsDb: -75, voiced: false, status: "unvoiced" }),
+      preset,
+      1_000,
+    );
 
     expect(state.activeStringId).toBeNull();
     expect(state.mode).toBe("probing");
@@ -172,10 +212,9 @@ describe("session lock and completion", () => {
     state.activeStringId = "E4";
     state.mode = "latched";
 
-    applyAnalysisFrame(state, makeFrame(329.6276), preset, 0);
-    const effect = applyAnalysisFrame(state, makeFrame(329.6276), preset, 600);
+    const result = feedSteadyFrames(state, preset, () => 329.6276, 0, 540);
 
-    expect(effect.completed).toBe(true);
+    expect(result.completed).toBe(true);
     expect(state.mode).toBe("completed");
   });
 });

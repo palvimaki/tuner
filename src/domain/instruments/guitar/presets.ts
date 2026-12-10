@@ -1,13 +1,10 @@
 import type { InstrumentString, TuningPreset } from "../../instrument";
 import { hzFromMidi, noteNameToMidi } from "../../../audio/note-math";
 
-// Plain ASCII label used by the UI ("E2", "Eb2", "F#3"…).
 function asciiLabel(note: string): string {
   return note;
 }
 
-// Suggested string gauges for standard-E acoustic/electric tuning (mil).
-// Keyed by string id so alternate tunings can reuse them where they overlap.
 const GAUGE_HINT_BY_ID: Readonly<Record<string, string>> = {
   E2: ".046",
   A2: ".036",
@@ -46,3 +43,10 @@ export const guitarPresets: readonly TuningPreset[] = [
   buildPreset("open-g", "Open G", ["D2", "G2", "D3", "G3", "B3", "D4"]),
   buildPreset("open-d", "Open D", ["D2", "A2", "D3", "F#3", "A3", "D4"]),
 ];
+
+export const chromaticPreset: TuningPreset = {
+  id: "chromatic",
+  name: "Chromatic",
+  isChromatic: true,
+  strings: [],
+};

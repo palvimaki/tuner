@@ -1,5 +1,5 @@
 import type { Instrument } from "../../instrument";
-import { guitarPresets } from "./presets";
+import { chromaticPreset, guitarPresets } from "./presets";
 
 export const guitarInstrument: Instrument = {
   id: "guitar-6",
@@ -9,5 +9,5 @@ export const guitarInstrument: Instrument = {
     rangeHz: [60, 420],
     onsetMode: "transient",
   },
-  presets: guitarPresets,
+  presets: [...guitarPresets, chromaticPreset],
 };

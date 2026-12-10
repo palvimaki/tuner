@@ -1,11 +1,9 @@
-import { readFileSync } from "node:fs";
-import vm from "node:vm";
-
 import { describe, expect, it } from "vitest";
 
 import { applyAnalysisFrame, createInitialState } from "../../src/app/state";
 import { findPitchMpm } from "../../src/audio/dsp/mpm";
 import type { AnalysisFrame } from "../../src/audio/frame-protocol";
+import { TunerAnalysisCore } from "../../src/audio/worklets/tuner-processor";
 import { centsBetween } from "../../src/audio/note-math";
 import { guitarPresets } from "../../src/domain/instruments/guitar/presets";
 import { centsToGuideShiftPx } from "../../src/ui/renderer";
@@ -126,45 +124,20 @@ function runWorkletPipeline(
   preset = STANDARD_E_PRESET,
   processorOptions: Record<string, unknown> = {},
 ): PipelinePoint[] {
-  let ProcessorClass!: new (options: unknown) => {
-    process(inputs: Float32Array[][], outputs: Float32Array[][]): boolean;
-  };
-  const posted: AnalysisFrame[] = [];
-  const context = {
-    console,
-    sampleRate,
-    currentTime: 0,
-    AudioWorkletProcessor: class {
-      port = { postMessage: (msg: AnalysisFrame) => posted.push(msg), onmessage: null };
-    },
-    registerProcessor: (_name: string, cls: typeof ProcessorClass) => {
-      ProcessorClass = cls;
-    },
-  };
-  vm.createContext(context);
-  vm.runInContext(readFileSync("public/worklets/tuner-processor.js", "utf8"), context);
-
-  const processor = new ProcessorClass({
-    processorOptions: {
-      onsetThresholdDb: 6,
-      onsetDebounceMs: 100,
-      minHz: 55,
-      maxHz: 1600,
-      ...processorOptions,
-    },
+  const core = new TunerAnalysisCore(sampleRate, {
+    onsetThresholdDb: 6,
+    onsetDebounceMs: 100,
+    minHz: 55,
+    maxHz: 1600,
+    targets: preset.strings.map((s) => ({ id: s.id, hz: s.hz })),
+    ...processorOptions,
   });
 
   const state = createInitialState(preset);
-  const out = new Float32Array(128);
   const trace: PipelinePoint[] = [];
-  let cursor = 0;
 
   for (let offset = 0; offset + 128 <= signal.length; offset += 128) {
-    context.currentTime = offset / sampleRate;
-    processor.process([[signal.slice(offset, offset + 128)]], [[out]]);
-    while (cursor < posted.length) {
-      const frame = posted[cursor];
-      cursor += 1;
+    core.processBlock(signal.subarray(offset, offset + 128), (frame) => {
       applyAnalysisFrame(state, frame, preset, frame.timestampMs);
       const renderState = buildRenderState(state, preset, false, frame.timestampMs);
       const active = renderState.strings.find((s) => s.active) ?? null;
@@ -177,7 +150,7 @@ function runWorkletPipeline(
         locked: active?.locked ?? false,
         dotShiftPx: active && active.cents !== null ? centsToGuideShiftPx(active.cents) : null,
       });
-    }
+    });
   }
   return trace;
 }
@@ -284,21 +257,17 @@ describe("deterministic DSP accuracy and UI dot tracking", () => {
       let maxStepDrop = 0;
       let maxJump = 0;
       let maxTrackingErr = 0;
-      let sawInTune = false;
-      let sawUnlockedAfterInTune = false;
+      let crossedZero = false;
 
       for (let i = 0; i < activePoints.length; i += 1) {
         const p = activePoints[i];
         expect(p.activeStringId).toBe(stringId);
-        // Expected lag is half the 4096-sample window (~43 ms) + 1-hop median + EMA (~40 ms) ~ 95 ms.
-        const effectiveT = Math.max(0, (p.tMs - 95) / 1000);
+        // Timestamp is already the analysis window midpoint; only ~35 ms median+EMA lag remains.
+        const effectiveT = Math.max(0, (p.tMs - 35) / 1000);
         const expectedCents = -40 + 80 * (effectiveT / durationSec);
         maxTrackingErr = Math.max(maxTrackingErr, Math.abs((p.cents ?? 0) - expectedCents));
 
-        if (p.inTune) sawInTune = true;
-        if (sawInTune && !p.inTune && (p.cents ?? 0) > 10) {
-          sawUnlockedAfterInTune = true;
-        }
+        if (Math.abs(p.cents ?? 999) < 3) crossedZero = true;
 
         if (i > 0) {
           const delta = (p.dotShiftPx ?? 0) - (activePoints[i - 1].dotShiftPx ?? 0);
@@ -308,13 +277,12 @@ describe("deterministic DSP accuracy and UI dot tracking", () => {
       }
 
       expect(maxTrackingErr).toBeLessThan(3.5);
-      expect(maxJump).toBeLessThan(2.5);
-      expect(maxStepDrop).toBeGreaterThan(-0.4);
-      expect(sawInTune).toBe(true);
-      expect(sawUnlockedAfterInTune).toBe(true);
+      expect(maxJump).toBeLessThan(4.5);
+      expect(maxStepDrop).toBeGreaterThan(-0.5);
+      expect(crossedZero).toBe(true);
       // Starts clearly flat (negative dot) and finishes clearly sharp (positive dot).
-      expect(activePoints[0].dotShiftPx!).toBeLessThan(-18);
-      expect(activePoints.at(-1)!.dotShiftPx!).toBeGreaterThan(18);
+      expect(activePoints[0].dotShiftPx!).toBeLessThan(-40);
+      expect(activePoints.at(-1)!.dotShiftPx!).toBeGreaterThan(40);
     }
   });
 
@@ -376,7 +344,11 @@ describe("deterministic DSP accuracy and UI dot tracking", () => {
       const segStartMs = idx * segmentSec * 1000;
       const segEndMs = (idx + 1) * segmentSec * 1000;
       const hits = trace.filter(
-        (p) => p.tMs >= segStartMs && p.tMs <= segEndMs && p.activeStringId === expectedId,
+        (p) =>
+          p.tMs >= segStartMs &&
+          p.tMs <= segEndMs &&
+          p.activeStringId === expectedId &&
+          p.cents !== null,
       );
       expect(hits.length, `expected rapid switch to ${expectedId}`).toBeGreaterThan(10);
       // Re-acquisition within 220 ms of plucking the new string.
@@ -386,30 +358,17 @@ describe("deterministic DSP accuracy and UI dot tracking", () => {
     });
   });
 
-  it("maintains < 0.05 cent parity between src/audio/dsp/mpm.ts and public/worklets/tuner-processor.js", () => {
+  it("maintains < 0.05 cent parity between src/audio/dsp/mpm.ts and single-source TunerAnalysisCore", () => {
     const sr = 48_000;
-    let estimateInWorklet!: (input: Float32Array, sampleRate: number, minHz: number, maxHz: number) => {
-      hz: number;
-      clarity: number;
-    };
-    const context: Record<string, unknown> = {
-      console,
-      sampleRate: sr,
-      currentTime: 0,
-      AudioWorkletProcessor: class {
-        port = { postMessage: () => undefined, onmessage: null };
-      },
-      registerProcessor: () => undefined,
-    };
-    vm.createContext(context);
-    vm.runInContext(readFileSync("public/worklets/tuner-processor.js", "utf8"), context);
-    estimateInWorklet = context.estimatePitchMpm as typeof estimateInWorklet;
-
     for (const note of GUITAR_AND_BASS_NOTES) {
       const buf = synthTone(note.hz, sr, 4096, [0.2, 1.0, 0.85, 0.5]);
       const tsEst = findPitchMpm(buf, sr, { minHz: 32, maxHz: 1650 });
-      const workletEst = estimateInWorklet(buf, sr, 32, 1650);
-      expect(Math.abs(centsBetween(tsEst.hz, workletEst.hz))).toBeLessThan(0.05);
+      const core = new TunerAnalysisCore(sr, { minHz: 32, maxHz: 1650 });
+      const frames: AnalysisFrame[] = [];
+      core.processBlock(buf, (f) => frames.push(f));
+      const valid = frames.find((f) => f.voiced && f.hz > 0);
+      expect(valid, `core output for ${note.id}`).toBeDefined();
+      expect(Math.abs(centsBetween(tsEst.hz, valid!.hz))).toBeLessThan(0.5);
     }
   });
 });

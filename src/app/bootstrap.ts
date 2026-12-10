@@ -9,14 +9,28 @@ import {
   markInstallHintOpened,
   markMicGranted,
 } from "./session";
-import { applyAnalysisFrame, createInitialState, resetForPreset } from "./state";
+import {
+  applyAnalysisFrame,
+  createInitialState,
+  expireStaleReadings,
+  resetForPreset,
+  setManualTarget,
+} from "./state";
+import { createDebugOverlay, isDebugEnabled, type DebugOverlayHandle } from "./debug";
 import { getPresetById } from "../domain/tuning";
-import { resolveStringTargetHz } from "../domain/instrument";
+import { resolveStringTargetHz, type TuningPreset } from "../domain/instrument";
 import { createControls } from "../ui/controls";
 import { Renderer } from "../ui/renderer";
 import { buildRenderState } from "../ui/scene";
 import { requestWakeLock, releaseWakeLock } from "../pwa/wake-lock";
-import { enableServiceWorkerAutoReload, loadVersionInfo, registerServiceWorker } from "../pwa/version";
+import {
+  checkForServiceWorkerUpdate,
+  enableServiceWorkerAutoReload,
+  loadVersionInfo,
+  queryControllerVersion,
+  registerServiceWorker,
+} from "../pwa/version";
+import { APP_VERSION, BUILD_TIME } from "../pwa/release";
 import type { RenderState } from "../ui/scene";
 
 function buildGlassVeil(): HTMLDivElement {
@@ -50,9 +64,8 @@ function buildGlassVeil(): HTMLDivElement {
 }
 
 function micRecoveryMessage(error: unknown): string {
-  const name = typeof error === "object" && error !== null && "name" in error
-    ? String(error.name)
-    : "";
+  const name =
+    typeof error === "object" && error !== null && "name" in error ? String(error.name) : "";
   if (name === "NotAllowedError") {
     return "Allow microphone access in your browser settings. Then tap Try again.";
   }
@@ -74,13 +87,23 @@ function micRecoveryMessage(error: unknown): string {
   return "The microphone did not start. Check browser settings, then tap Try again.";
 }
 
-function targetsForPreset(preset: ReturnType<typeof getPresetById>): AnalysisTarget[] {
-  return preset.strings.map((stringDef) => ({ id: stringDef.id, hz: resolveStringTargetHz(stringDef) }));
+function targetsForPreset(preset: TuningPreset): AnalysisTarget[] {
+  return preset.strings.map((stringDef) => ({
+    id: stringDef.id,
+    hz: resolveStringTargetHz(stringDef),
+  }));
+}
+
+function manualTargetHzFor(preset: TuningPreset, stringId: string | null): number | null {
+  if (!stringId || preset.isChromatic) return null;
+  const def = preset.strings.find((s) => s.id === stringId);
+  return def ? resolveStringTargetHz(def) : null;
 }
 
 type StartSource = "auto" | "user";
 
 const USER_MIC_START_TIMEOUT_MS = 20_000;
+const STALE_WATCHDOG_INTERVAL_MS = 60;
 
 interface StartInFlight {
   promise: Promise<void>;
@@ -94,23 +117,18 @@ function namedError(name: string, message: string): Error {
 }
 
 export async function bootstrapApp(root: HTMLElement): Promise<void> {
-  const version = await loadVersionInfo().catch(() => ({
-    appVersion: "0.1.0",
-    buildTime: new Date().toISOString(),
-  }));
-  // Register off the critical first-paint path, and reload long-lived tabs when
-  // a freshly-activated service worker takes over (see pwa/version.ts).
+  // Attach controllerchange listener synchronously BEFORE any async bootstrap work.
   enableServiceWorkerAutoReload();
-  void registerServiceWorker(version.appVersion);
+  const version = await loadVersionInfo().catch(() => ({
+    appVersion: APP_VERSION,
+    buildTime: BUILD_TIME,
+  }));
+  void registerServiceWorker();
 
   const instrument = instrumentRegistry.guitar;
   let preset = getPresetById(instrument.presets, instrument.defaultPresetId);
   let state = createInitialState(preset);
 
-  // The tuner readout is drawn on <canvas>, which screen readers cannot see.
-  // Mirror the active-string / in-tune / completion state into a polite live
-  // region so the same information is announced audibly. Only re-announces when
-  // the meaningful state changes, to avoid flooding the reader every frame.
   const ariaLive = document.createElement("div");
   ariaLive.className = "sr-only";
   ariaLive.setAttribute("role", "status");
@@ -121,15 +139,16 @@ export async function bootstrapApp(root: HTMLElement): Promise<void> {
     let text = "";
     if (renderState.mode === "completed") {
       text = "All strings tuned.";
+    } else if (renderState.meter?.activeLabel) {
+      text = renderState.meter.liveLocked
+        ? `${renderState.meter.activeLabel}, in tune`
+        : renderState.meter.activeLabel;
     } else {
       const active = renderState.strings.find((stringState) => stringState.active);
       if (active) {
         text = active.inTune ? `${active.label}, in tune` : active.label;
       }
     }
-    // Update on every change — including the empty state when no string is
-    // active — so clearing the active string resets the announcement and a
-    // later re-pluck of the same string re-announces instead of being skipped.
     if (text !== lastAnnouncement) {
       lastAnnouncement = text;
       ariaLive.textContent = text;
@@ -141,6 +160,17 @@ export async function bootstrapApp(root: HTMLElement): Promise<void> {
   const canvas = document.createElement("canvas");
   canvas.className = "stage";
   const renderer = new Renderer(canvas);
+
+  const engine = new AudioEngine(instrument, version);
+
+  const syncUi = (nowMs = performance.now()): RenderState => {
+    const renderState = buildRenderState(state, preset, !hasOpenedControls(), nowMs);
+    controls.setStringLabels(renderState.strings, state.manualTargetStringId);
+    renderer.setState(renderState);
+    announce(renderState);
+    return renderState;
+  };
+
   const controls = createControls({
     presets: instrument.presets,
     activePresetId: preset.id,
@@ -159,18 +189,38 @@ export async function bootstrapApp(root: HTMLElement): Promise<void> {
       state = resetForPreset(preset);
       controls.setActivePreset(presetId);
       controls.setPulse(false);
-      const renderState = buildRenderState(state, preset, !hasOpenedControls(), performance.now());
-      controls.setStringLabels(renderState.strings);
-      renderer.setState(renderState);
-      announce(renderState);
-      if (engine) engine.setTargets(targetsForPreset(preset));
+      syncUi(performance.now());
+      engine.setTargets(targetsForPreset(preset), {
+        manualTargetHz: null,
+        chromatic: preset.isChromatic === true,
+      });
+    },
+    onSelectString(stringId) {
+      setManualTarget(state, preset, stringId, performance.now());
+      syncUi(performance.now());
+      engine.setTargets(targetsForPreset(preset), {
+        manualTargetHz: manualTargetHzFor(preset, state.manualTargetStringId),
+        chromatic: preset.isChromatic === true,
+      });
     },
   });
+
+  const debugOverlay: DebugOverlayHandle | null = isDebugEnabled() ? createDebugOverlay() : null;
+  if (debugOverlay) {
+    if (typeof engine.getDiagnostics === "function") {
+      debugOverlay.setCaptureProvider(() => engine.getDiagnostics());
+    }
+    void queryControllerVersion().then((swVer) => debugOverlay.setSwVersion(swVer));
+  }
+
   const glassVeil = buildGlassVeil();
-  shell.append(canvas, controls.root, glassVeil, ariaLive);
+  if (debugOverlay) {
+    shell.append(canvas, controls.root, glassVeil, debugOverlay.root, ariaLive);
+  } else {
+    shell.append(canvas, controls.root, glassVeil, ariaLive);
+  }
   root.replaceChildren(shell);
 
-  const engine = new AudioEngine(instrument, version);
   const micButton = glassVeil.querySelector<HTMLButtonElement>("button");
   const micButtonLabel = glassVeil.querySelector<HTMLSpanElement>(".mic-button-label");
   const micRecovery = glassVeil.querySelector<HTMLParagraphElement>(".mic-recovery");
@@ -199,30 +249,91 @@ export async function bootstrapApp(root: HTMLElement): Promise<void> {
     micButtonLabel!.textContent = "Try again";
     setMicButtonEnabled(true);
   };
+
   let audioWasLive = false;
   let resumeAfterVisibilityRestore = false;
   let lifecycleGeneration = 0;
   let activeStartToken = 0;
   let startInFlight: StartInFlight | null = null;
+  let watchdogId: number | null = null;
+
+  const stopWatchdog = (): void => {
+    if (watchdogId !== null && typeof window.clearInterval === "function") {
+      window.clearInterval(watchdogId);
+      watchdogId = null;
+    }
+  };
+
+  const startWatchdog = (): void => {
+    if (watchdogId !== null || typeof window.setInterval !== "function") return;
+    watchdogId = window.setInterval(() => {
+      const nowMs = performance.now();
+      const prevManualId = state.manualTargetStringId;
+      if (expireStaleReadings(state, preset, nowMs)) {
+        syncUi(nowMs);
+        if (state.manualTargetStringId !== prevManualId) {
+          engine.setTargets(targetsForPreset(preset), {
+            manualTargetHz: manualTargetHzFor(preset, state.manualTargetStringId),
+            chromatic: preset.isChromatic === true,
+          });
+        }
+      }
+    }, STALE_WATCHDOG_INTERVAL_MS);
+  };
+
   const detachEngine = (): void => {
-    // AudioEngine.stop() detaches its state before AudioContext.close() settles.
-    // Cleanup must not block recovery or the next user-started request.
+    stopWatchdog();
     void engine.stop().catch(() => undefined);
   };
+
   engine.onFrame((frame) => {
     const nowMs = performance.now();
     applyAnalysisFrame(state, frame, preset, nowMs);
-    const renderState = buildRenderState(state, preset, !hasOpenedControls(), nowMs);
-    controls.setStringLabels(renderState.strings);
-    renderer.setState(renderState);
-    announce(renderState);
+    const renderState = syncUi(nowMs);
+    if (debugOverlay) {
+      const drawn =
+        typeof renderer.renderAt === "function"
+          ? renderer.renderAt(nowMs)
+          : typeof renderer.getLastDrawnTelemetry === "function"
+            ? renderer.getLastDrawnTelemetry()
+            : null;
+      const lockState = renderState.meter?.liveLocked
+        ? "locked"
+        : (renderState.meter?.lockProgress ?? 0) > 0
+          ? "locking"
+          : "idle";
+      debugOverlay.recordFrame(frame, {
+        arrivalMs: nowMs,
+        activeString: renderState.meter?.activeLabel ?? null,
+        targetHz: renderState.meter?.targetHz ?? null,
+        rawCents: renderState.meter?.rawCents ?? null,
+        displayCents: renderState.meter?.cents ?? null,
+        dotX: drawn?.dotX ?? null,
+        meterCenterX: drawn?.meterCenterX ?? null,
+        lockState,
+      });
+    }
   });
+
+  if (typeof engine.onHealth === "function") {
+    engine.onHealth((event) => {
+      if (event.reason === "track_mute" || event.reason === "track_ended" || event.reason === "processor_error") {
+        const nowMs = performance.now();
+        if (expireStaleReadings(state, preset, nowMs, true)) {
+          syncUi(nowMs);
+        }
+      }
+    });
+  }
 
   const runStartAudio = async (token: number, source: StartSource): Promise<void> => {
     const generation = lifecycleGeneration;
     try {
       if (source === "user") showProgress();
-      const startPromise = engine.start(targetsForPreset(preset));
+      const startPromise = engine.start(targetsForPreset(preset), {
+        manualTargetHz: manualTargetHzFor(preset, state.manualTargetStringId),
+        chromatic: preset.isChromatic === true,
+      });
       if (source === "user") {
         let timeoutId: number | undefined;
         try {
@@ -230,10 +341,12 @@ export async function bootstrapApp(root: HTMLElement): Promise<void> {
             startPromise,
             new Promise<never>((_resolve, reject) => {
               timeoutId = window.setTimeout(() => {
-                reject(namedError(
-                  "TimeoutError",
-                  "The microphone request did not finish within 20 seconds.",
-                ));
+                reject(
+                  namedError(
+                    "TimeoutError",
+                    "The microphone request did not finish within 20 seconds.",
+                  ),
+                );
               }, USER_MIC_START_TIMEOUT_MS);
             }),
           ]);
@@ -257,10 +370,7 @@ export async function bootstrapApp(root: HTMLElement): Promise<void> {
           glassVeil.hidden = false;
           detachEngine();
           if (token !== activeStartToken) return;
-          showRecovery(namedError(
-            "NotRunningError",
-            "The audio context did not start.",
-          ));
+          showRecovery(namedError("NotRunningError", "The audio context did not start."));
         }
         return;
       }
@@ -268,6 +378,7 @@ export async function bootstrapApp(root: HTMLElement): Promise<void> {
       audioWasLive = true;
       clearRecovery();
       glassVeil.hidden = true;
+      startWatchdog();
       await requestWakeLock();
     } catch (error) {
       if (token === activeStartToken) {
@@ -312,17 +423,17 @@ export async function bootstrapApp(root: HTMLElement): Promise<void> {
     const entry = startInFlight;
     if (!entry || entry.source !== "user") return false;
 
-    // Invalidate this request before cleanup. Its eventual completion must not
-    // replace the recovery state after the document returns.
     activeStartToken += 1;
     audioWasLive = false;
     glassVeil.hidden = false;
     detachEngine();
     if (startInFlight === entry) startInFlight = null;
-    showRecovery(namedError(
-      "NotRunningError",
-      "The microphone request was stopped while the page was inactive.",
-    ));
+    showRecovery(
+      namedError(
+        "NotRunningError",
+        "The microphone request was stopped while the page was inactive.",
+      ),
+    );
     return true;
   };
 
@@ -341,9 +452,13 @@ export async function bootstrapApp(root: HTMLElement): Promise<void> {
       audioWasLive = false;
       glassVeil.hidden = false;
       void releaseWakeLock();
+      if (expireStaleReadings(state, preset, performance.now(), true)) {
+        syncUi(performance.now());
+      }
       if (!cancelPendingUserStart()) detachEngine();
       return;
     }
+    void checkForServiceWorkerUpdate();
     if (resumeAfterVisibilityRestore) {
       resumeAfterVisibilityRestore = false;
       void startAudio("auto");
@@ -364,13 +479,5 @@ export async function bootstrapApp(root: HTMLElement): Promise<void> {
     detachEngine();
   });
 
-  const initialRenderState = buildRenderState(
-    state,
-    preset,
-    !hasOpenedControls(),
-    performance.now(),
-  );
-  controls.setStringLabels(initialRenderState.strings);
-  renderer.setState(initialRenderState);
-  announce(initialRenderState);
+  syncUi(performance.now());
 }

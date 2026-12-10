@@ -58,37 +58,63 @@ button {
 .picker-toggle,
 .preset-panel,
 .preset-button,
-.mic-button {
+.mic-button,
+.string-label,
+.auto-pill,
+.debug-hud {
   pointer-events: auto;
 }
 
 .string-labels {
   position: absolute;
-  top: calc(max(18px, env(safe-area-inset-top)) + 38px);
-  left: 16vw;
-  right: 16vw;
-  display: flex;
-  justify-content: space-between;
-  align-items: flex-start;
+  top: calc(max(18px, env(safe-area-inset-top)) + 56px);
+  left: 0;
+  right: 0;
+  height: 40px;
   pointer-events: none;
 }
 
 .string-label {
-  min-width: 3ch;
+  position: absolute;
+  left: var(--string-x-pct, 50%);
+  top: 0;
+  transform: translateX(-50%);
+  min-width: 40px;
+  min-height: 36px;
+  padding: 4px 6px;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  background: transparent;
   text-align: center;
   font-family: ui-serif, Georgia, "Times New Roman", serif;
-  font-size: clamp(17px, 4.2vw, 24px);
+  font-size: clamp(16px, 4vw, 22px);
   font-weight: 400;
   letter-spacing: 0;
+  line-height: 1.1;
   color: rgba(245, 229, 191, 0.78);
   text-shadow: 0 1px 10px rgba(0, 0, 0, 0.42);
+  cursor: pointer;
   transition:
     color 160ms ease,
-    opacity 160ms ease;
+    border-color 160ms ease,
+    background-color 160ms ease;
+}
+
+.string-label:hover,
+.string-label:focus-visible {
+  background: rgba(38, 28, 22, 0.56);
+  border-color: rgba(245, 229, 191, 0.24);
+  outline: none;
 }
 
 .string-label[data-active="1"] {
-  color: rgba(245, 229, 191, 0.9);
+  color: rgba(252, 240, 209, 0.98);
+}
+
+.string-label[data-manual="1"] {
+  background: rgba(52, 38, 28, 0.78);
+  border-color: rgba(249, 233, 179, 0.54);
+  color: rgba(252, 240, 209, 1);
 }
 
 .string-label[data-in-tune="1"] {
@@ -98,6 +124,31 @@ button {
 
 .string-label[data-locked="1"] {
   color: rgba(88, 226, 122, 0.98);
+}
+
+.auto-pill {
+  position: absolute;
+  top: calc(max(18px, env(safe-area-inset-top)) + 102px);
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 4px 14px;
+  border-radius: 999px;
+  border: 1px solid rgba(238, 217, 170, 0.28);
+  background: rgba(24, 18, 14, 0.76);
+  backdrop-filter: blur(12px);
+  color: rgba(245, 229, 191, 0.92);
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  cursor: pointer;
+}
+
+.auto-pill:hover,
+.auto-pill:focus-visible {
+  background: rgba(52, 38, 28, 0.88);
+  border-color: rgba(249, 233, 179, 0.48);
+  outline: none;
 }
 
 .brand-mark {
@@ -177,11 +228,14 @@ button {
   gap: 4px;
   padding: 8px;
   width: min(220px, calc(100vw - 32px));
+  max-height: calc(100dvh - max(18px, env(safe-area-inset-top)) - 72px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
   border-radius: 18px;
-  background: rgba(20, 15, 13, 0.82);
+  background: rgba(20, 15, 13, 0.88);
   border: 1px solid rgba(234, 214, 178, 0.14);
   backdrop-filter: blur(18px);
-  z-index: 2;
+  z-index: 4;
 }
 
 .install-panel {
@@ -193,11 +247,11 @@ button {
   width: min(340px, calc(100vw - 36px));
   padding: 12px;
   border-radius: 8px;
-  background: rgba(20, 15, 13, 0.88);
+  background: rgba(20, 15, 13, 0.9);
   border: 1px solid rgba(234, 214, 178, 0.16);
   backdrop-filter: blur(18px);
   color: rgba(245, 229, 191, 0.9);
-  z-index: 3;
+  z-index: 4;
   box-shadow: 0 18px 50px rgba(0, 0, 0, 0.28);
 }
 
@@ -304,6 +358,7 @@ button {
   padding: 6px 10px;
   text-align: left;
   color: rgba(245, 229, 191, 0.86);
+  cursor: pointer;
 }
 
 .preset-button:hover,
@@ -350,7 +405,7 @@ button {
   pointer-events: none;
   background: rgba(10, 7, 7, 0.26);
   backdrop-filter: blur(10px);
-  z-index: 1;
+  z-index: 3;
 }
 
 .mic-activation {
@@ -362,7 +417,9 @@ button {
 
 .glass-veil[hidden],
 .install-panel[hidden],
-.preset-panel[hidden] {
+.preset-panel[hidden],
+.string-labels[hidden],
+.auto-pill[hidden] {
   display: none !important;
 }
 
@@ -439,8 +496,44 @@ button {
   transform: translateX(-50%);
 }
 
-/* Visually hidden but available to assistive tech (screen-reader live region
-   narrates the active string / in-tune / completion state drawn on canvas). */
+.debug-hud {
+  position: absolute;
+  left: max(12px, env(safe-area-inset-left));
+  bottom: max(12px, env(safe-area-inset-bottom));
+  z-index: 5;
+  display: grid;
+  gap: 6px;
+  max-width: min(360px, calc(100vw - 24px));
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: rgba(10, 10, 10, 0.88);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  font-family: ui-monospace, "SF Mono", Menlo, monospace;
+  font-size: 11px;
+  color: #f1f3f7;
+}
+
+.debug-readout {
+  margin: 0;
+  white-space: pre-wrap;
+  line-height: 1.35;
+}
+
+.debug-actions {
+  display: flex;
+  gap: 6px;
+}
+
+.debug-btn {
+  padding: 4px 8px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  background: #1a1a1a;
+  color: #f1f3f7;
+  font-size: 11px;
+  cursor: pointer;
+}
+
 .sr-only {
   position: absolute;
   width: 1px;

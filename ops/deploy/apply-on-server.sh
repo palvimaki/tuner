@@ -157,6 +157,17 @@ server {
         add_header Cache-Control "no-cache, max-age=0, must-revalidate" always;
     }
 
+    location = /release-manifest.json {
+        try_files $uri =404;
+        add_header Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; media-src 'self'; connect-src 'self'; font-src 'self'; manifest-src 'self'; worker-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; upgrade-insecure-requests" always;
+        add_header Permissions-Policy "microphone=(self), camera=(), geolocation=(), gyroscope=(), magnetometer=(), midi=(), payment=(), usb=(), xr-spatial-tracking=()" always;
+        add_header X-Frame-Options "DENY" always;
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+        add_header Strict-Transport-Security "max-age=31536000; includeSubDomains; preload" always;
+        add_header Cache-Control "no-cache, max-age=0, must-revalidate" always;
+    }
+
     location = /sw.js {
         try_files $uri =404;
         add_header Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; media-src 'self'; connect-src 'self'; font-src 'self'; manifest-src 'self'; worker-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; upgrade-insecure-requests" always;
@@ -188,7 +199,7 @@ server {
         add_header X-Content-Type-Options "nosniff" always;
         add_header Referrer-Policy "strict-origin-when-cross-origin" always;
         add_header Strict-Transport-Security "max-age=31536000; includeSubDomains; preload" always;
-        add_header Cache-Control "public, max-age=31536000, immutable" always;
+        add_header Cache-Control "no-cache, max-age=0, must-revalidate" always;
     }
 
     location ^~ /icons/ {
@@ -232,6 +243,7 @@ server {
         add_header X-Content-Type-Options "nosniff" always;
         add_header Referrer-Policy "strict-origin-when-cross-origin" always;
         add_header Strict-Transport-Security "max-age=31536000; includeSubDomains; preload" always;
+        add_header Cache-Control "no-cache, max-age=0, must-revalidate" always;
     }
 
     listen 443 ssl; # managed by Certbot

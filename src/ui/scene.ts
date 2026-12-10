@@ -53,7 +53,10 @@ export function buildRenderState(
     celebrationProgress,
     strings: preset.strings.map((stringDef) => {
       const stringState = state.strings[stringDef.id];
-      const inTune = stringState.lockStartedMs !== null || stringState.lockedInThisSession;
+      const active = state.activeStringId === stringDef.id;
+      const inTune = active
+        ? stringState.lockStartedMs !== null
+        : stringState.lockedInThisSession;
       const lockProgress =
         stringState.lockStartedMs === null
           ? 0
@@ -65,7 +68,7 @@ export function buildRenderState(
       return {
         id: stringDef.id,
         label: stringDef.displayLabel ?? stringDef.id,
-        active: state.activeStringId === stringDef.id,
+        active,
         locked: stringState.lockedInThisSession,
         inTune,
         lockProgress,

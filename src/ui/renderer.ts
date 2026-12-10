@@ -1,7 +1,20 @@
 import { computeStringXs, type RenderState } from "./scene";
 
+const MAX_GUIDE_SHIFT_PX = 32;
+const FULL_SCALE_CENTS = 50;
+const DOT_SMOOTH_TAU_MS = 35;
+
+export function centsToGuideShiftPx(cents: number): number {
+  return Math.max(
+    -MAX_GUIDE_SHIFT_PX,
+    Math.min(MAX_GUIDE_SHIFT_PX, (cents / FULL_SCALE_CENTS) * MAX_GUIDE_SHIFT_PX),
+  );
+}
+
 export class Renderer {
   private readonly context: CanvasRenderingContext2D;
+  private readonly displayedShifts = new Map<string, number>();
+  private lastRenderMs = 0;
   private state: RenderState = {
     mode: "idle",
     strings: [],
@@ -35,6 +48,9 @@ export class Renderer {
     const { context } = this;
     const width = window.innerWidth;
     const height = window.innerHeight;
+    const dtMs = this.lastRenderMs > 0 ? Math.max(0, Math.min(100, timestamp - this.lastRenderMs)) : 16;
+    this.lastRenderMs = timestamp;
+    const smoothFactor = 1 - Math.exp(-dtMs / DOT_SMOOTH_TAU_MS);
 
     const gradient = context.createLinearGradient(0, 0, 0, height);
     gradient.addColorStop(0, "#120b08");
@@ -62,19 +78,43 @@ export class Renderer {
     this.state.strings.forEach((stringState, index) => {
       const x = xs[index];
       const amp = Math.min(30, stringState.amplitude * 260);
-      const cents = stringState.cents ?? 0;
-      const hue = stringState.locked || stringState.inTune ? "rgba(88, 226, 122, 0.98)" : stringState.active ? "rgba(249, 233, 179, 0.96)" : "rgba(198, 189, 170, 0.72)";
-      const guideShift = stringState.locked || stringState.inTune ? 0 : Math.max(-32, Math.min(32, (cents / 50) * 32));
-      const settled = stringState.locked || stringState.inTune;
+      const isGreen = stringState.active
+        ? stringState.inTune
+        : stringState.locked || stringState.inTune;
+      const hue = isGreen
+        ? "rgba(88, 226, 122, 0.98)"
+        : stringState.active
+          ? "rgba(249, 233, 179, 0.96)"
+          : "rgba(198, 189, 170, 0.72)";
+
+      let guideShift = 0;
+      if (stringState.active && stringState.cents !== null) {
+        const targetShift = centsToGuideShiftPx(stringState.cents);
+        const prevShift = this.displayedShifts.get(stringState.id);
+        guideShift =
+          prevShift === undefined
+            ? targetShift
+            : prevShift + (targetShift - prevShift) * smoothFactor;
+        this.displayedShifts.set(stringState.id, guideShift);
+      } else {
+        this.displayedShifts.delete(stringState.id);
+      }
+
+      const settled = !stringState.active && stringState.locked;
 
       context.strokeStyle = hue;
-      context.lineWidth = stringState.active || stringState.inTune ? 3 : 2;
-      context.shadowBlur = stringState.active || stringState.locked || stringState.inTune ? 18 : 8;
-      context.shadowColor = stringState.locked || stringState.inTune ? "rgba(74, 222, 128, 0.72)" : "rgba(255, 234, 180, 0.55)";
+      context.lineWidth = stringState.active || isGreen ? 3 : 2;
+      context.shadowBlur = stringState.active || isGreen ? 18 : 8;
+      context.shadowColor = isGreen ? "rgba(74, 222, 128, 0.72)" : "rgba(255, 234, 180, 0.55)";
       context.beginPath();
       for (let y = 48; y <= height - 48; y += 12) {
         const t = (y / height) * Math.PI * 4 + timestamp * 0.01;
-        const dx = settled ? 0 : stringState.active ? Math.sin(t) * amp * Math.exp(-y / height) : Math.sin(t) * amp * 0.2;
+        const dx =
+          settled || (stringState.active && stringState.inTune)
+            ? 0
+            : stringState.active
+              ? Math.sin(t) * amp * Math.exp(-y / height)
+              : Math.sin(t) * amp * 0.2;
         if (y === 48) context.moveTo(x + dx, y);
         else context.lineTo(x + dx, y);
       }
@@ -90,14 +130,16 @@ export class Renderer {
         context.stroke();
       }
 
-      if (stringState.active || stringState.locked || stringState.inTune) {
-        const settledDot = stringState.locked || stringState.inTune;
-        const dotX = settledDot ? x : x + guideShift;
-        context.fillStyle = settledDot ? "rgba(88, 226, 122, 0.98)" : "rgba(255, 228, 171, 0.78)";
+      const showLiveDot = stringState.active && stringState.cents !== null;
+      const showLockedInactiveDot = !stringState.active && stringState.locked;
+      if (showLiveDot || showLockedInactiveDot) {
+        // Active dot ALWAYS reflects live continuous cents; never snaps or freezes.
+        const dotX = showLiveDot ? x + guideShift : x;
+        context.fillStyle = isGreen ? "rgba(88, 226, 122, 0.98)" : "rgba(255, 228, 171, 0.78)";
         context.beginPath();
-        context.arc(dotX, height * 0.5, settledDot ? 10 : 8, 0, Math.PI * 2);
+        context.arc(dotX, height * 0.5, isGreen ? 10 : 8, 0, Math.PI * 2);
         context.fill();
-        if (stringState.locked || stringState.inTune) {
+        if (isGreen) {
           const ringRadius = 15 + stringState.lockProgress * 7;
           context.strokeStyle = "rgba(187, 247, 208, 0.62)";
           context.lineWidth = 2;
@@ -107,7 +149,13 @@ export class Renderer {
           context.strokeStyle = "rgba(34, 197, 94, 0.88)";
           context.lineWidth = 3;
           context.beginPath();
-          context.arc(x, height * 0.5, 24, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * stringState.lockProgress);
+          context.arc(
+            x,
+            height * 0.5,
+            24,
+            -Math.PI / 2,
+            -Math.PI / 2 + Math.PI * 2 * stringState.lockProgress,
+          );
           context.stroke();
           if (stringState.donePulse > 0) {
             context.strokeStyle = `rgba(187, 247, 208, ${0.72 * stringState.donePulse})`;
@@ -138,7 +186,10 @@ export class Renderer {
       context.font = "600 14px Avenir Next, Helvetica Neue, sans-serif";
       context.textAlign = "center";
       context.textBaseline = "middle";
-      context.fillStyle = activeString?.inTune || this.state.mode === "completed" ? "rgba(187, 247, 208, 0.98)" : "rgba(245, 229, 191, 0.72)";
+      context.fillStyle =
+        activeString?.inTune || this.state.mode === "completed"
+          ? "rgba(187, 247, 208, 0.98)"
+          : "rgba(245, 229, 191, 0.72)";
       context.shadowBlur = activeString?.inTune || this.state.mode === "completed" ? 18 : 0;
       context.shadowColor = "rgba(34, 197, 94, 0.56)";
       context.fillText(statusText, width / 2, height - 48);

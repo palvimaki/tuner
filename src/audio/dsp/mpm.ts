@@ -4,6 +4,13 @@ export interface PitchResult {
   period: number;
 }
 
+export interface NsdfCandidate {
+  hz: number;
+  clarity: number;
+  period: number;
+  peakIndex: number;
+}
+
 export interface PitchOptions {
   minHz?: number;
   maxHz?: number;
@@ -11,9 +18,14 @@ export interface PitchOptions {
   keyMaxRatio?: number;
 }
 
-export const DEFAULT_MIN_HZ = 35;
+export interface CandidateOptions extends PitchOptions {
+  maxCandidates?: number;
+  minPeakValue?: number;
+}
+
+export const DEFAULT_MIN_HZ = 55;
 export const DEFAULT_MAX_HZ = 1600;
-export const DEFAULT_CLARITY_THRESHOLD = 0.75;
+export const DEFAULT_CLARITY_THRESHOLD = 0.78;
 export const DEFAULT_KEY_MAX_RATIO = 0.85;
 
 interface FftPlan {
@@ -24,6 +36,10 @@ interface FftPlan {
   re: Float64Array;
   im: Float64Array;
   prefixSq: Float64Array;
+  blackman: Float64Array;
+  specRe: Float64Array;
+  specIm: Float64Array;
+  powerSpectrum: Float64Array;
 }
 
 const fftPlans = new Map<number, FftPlan>();
@@ -53,6 +69,22 @@ function getFftPlan(size: number): FftPlan {
     sin[i] = Math.sin(angle);
   }
 
+  // Exact 3-term Blackman window (-58 dB first sidelobe, <-70 dB at 7+ bins).
+  const blackman = new Float64Array(size);
+  const invNm1 = size > 1 ? 1 / (size - 1) : 1;
+  let winPowerSum = 0;
+  for (let i = 0; i < size; i += 1) {
+    const phase = 2 * Math.PI * i * invNm1;
+    const w = 0.42 - 0.5 * Math.cos(phase) + 0.08 * Math.cos(2 * phase);
+    blackman[i] = w;
+    winPowerSum += w * w;
+  }
+  // Normalize window so sum(w^2) = size (Preserves Parseval power scale).
+  const norm = Math.sqrt(size / Math.max(winPowerSum, 1e-12));
+  for (let i = 0; i < size; i += 1) {
+    blackman[i] *= norm;
+  }
+
   plan = {
     size,
     bitrev,
@@ -61,6 +93,10 @@ function getFftPlan(size: number): FftPlan {
     re: new Float64Array(size),
     im: new Float64Array(size),
     prefixSq: new Float64Array(size + 1),
+    blackman,
+    specRe: new Float64Array(size),
+    specIm: new Float64Array(size),
+    powerSpectrum: new Float64Array(half + 1),
   };
   fftPlans.set(size, plan);
   return plan;
@@ -106,11 +142,56 @@ function fftInPlace(re: Float64Array, im: Float64Array, plan: FftPlan): void {
 }
 
 /**
+ * Compute one-sided Blackman-windowed power spectrum reusing typed scratch buffers.
+ * Returns a view of length fftSize/2 + 1 where sum(P[0..half]) matches mean-square signal power.
+ */
+export function computeBlackmanPowerSpectrum(input: ArrayLike<number>): {
+  power: Float64Array;
+  fftSize: number;
+} {
+  const n = input.length;
+  let fftSize = 1;
+  while (fftSize < n) fftSize <<= 1;
+
+  const plan = getFftPlan(fftSize);
+  const { specRe, specIm, blackman, powerSpectrum } = plan;
+
+  let mean = 0;
+  for (let i = 0; i < n; i += 1) {
+    mean += input[i] ?? 0;
+  }
+  mean /= Math.max(1, n);
+
+  specRe.fill(0);
+  specIm.fill(0);
+  for (let i = 0; i < n; i += 1) {
+    specRe[i] = ((input[i] ?? 0) - mean) * blackman[i];
+  }
+
+  fftInPlace(specRe, specIm, plan);
+
+  const half = fftSize >> 1;
+  const invN2 = 1 / (fftSize * fftSize);
+  powerSpectrum[0] = (specRe[0] * specRe[0] + specIm[0] * specIm[0]) * invN2;
+  for (let k = 1; k < half; k += 1) {
+    const mag2 = specRe[k] * specRe[k] + specIm[k] * specIm[k];
+    powerSpectrum[k] = 2 * mag2 * invN2;
+  }
+  powerSpectrum[half] = (specRe[half] * specRe[half] + specIm[half] * specIm[half]) * invN2;
+
+  return { power: powerSpectrum, fftSize };
+}
+
+/**
  * Fixed-window Normalized Square Difference Function (NSDF), FFT-accelerated.
  * Uses a constant correlation window W = N - maxTau so longer lags have zero
  * denominator bias, with exact mean subtraction for DC removal.
  */
-export function computeNsdf(input: ArrayLike<number>, maxTau?: number): Float64Array {
+export function computeNsdf(
+  input: ArrayLike<number>,
+  maxTau?: number,
+  outBuffer?: Float64Array,
+): Float64Array {
   const n = input.length;
   const lagLimit = maxTau !== undefined ? Math.min(n >> 1, maxTau) : n >> 1;
   const windowLength = n - lagLimit;
@@ -139,7 +220,11 @@ export function computeNsdf(input: ArrayLike<number>, maxTau?: number): Float64A
   }
 
   const e0 = prefixSq[windowLength];
-  const out = new Float64Array(lagLimit);
+  const out =
+    outBuffer && outBuffer.length >= lagLimit
+      ? outBuffer.subarray(0, lagLimit)
+      : new Float64Array(lagLimit);
+  out.fill(0);
   if (e0 <= 1e-12) return out;
 
   fftInPlace(re, im, plan);
@@ -162,7 +247,6 @@ export function computeNsdf(input: ArrayLike<number>, maxTau?: number): Float64A
     const ai = 0.5 * (ik - ij);
     const br = 0.5 * (ik + ij);
     const bi = 0.5 * (rj - rk);
-    // conj(conj(A) * B) so forward FFT yields M * sum_i a[i] * b[i + tau]
     const pr = ar * br + ai * bi;
     const pi = ai * br - ar * bi;
     re[k] = pr;
@@ -205,12 +289,16 @@ export function parabolicPeak(
   return { index: index + delta, value };
 }
 
-interface KeyPeak {
+export interface KeyPeak {
   index: number;
   value: number;
 }
 
-function collectKeyMaxima(nsdf: ArrayLike<number>, minTau: number, maxTau: number): KeyPeak[] {
+export function collectKeyMaxima(
+  nsdf: ArrayLike<number>,
+  minTau: number,
+  maxTau: number,
+): KeyPeak[] {
   const limit = Math.min(nsdf.length - 1, maxTau);
   let startTau = 1;
   while (startTau < limit && (nsdf[startTau] ?? 0) > 0) {
@@ -276,14 +364,75 @@ export function pickPeak(
   return chosen.index;
 }
 
+export function extractNsdfCandidates(
+  input: ArrayLike<number>,
+  sampleRate: number,
+  options: CandidateOptions = {},
+  nsdfScratch?: Float64Array,
+): {
+  nsdf: Float64Array;
+  peaks: KeyPeak[];
+  candidates: NsdfCandidate[];
+  maxClarity: number;
+} {
+  const minHz = options.minHz ?? DEFAULT_MIN_HZ;
+  const maxHz = options.maxHz ?? DEFAULT_MAX_HZ;
+  const minPeakValue = options.minPeakValue ?? 0.55;
+  const maxCandidates = options.maxCandidates ?? 6;
+
+  const maxTau = Math.min(input.length >> 1, Math.ceil(sampleRate / minHz) + 4);
+  const minTau = Math.max(2, Math.floor(sampleRate / maxHz) - 1);
+  if (maxTau <= minTau + 2) {
+    return { nsdf: new Float64Array(0), peaks: [], candidates: [], maxClarity: 0 };
+  }
+
+  const nsdf = computeNsdf(input, maxTau, nsdfScratch);
+  if (nsdf.length === 0) {
+    return { nsdf, peaks: [], candidates: [], maxClarity: 0 };
+  }
+
+  const peaks = collectKeyMaxima(nsdf, minTau, maxTau - 1);
+  if (peaks.length === 0) {
+    return { nsdf, peaks: [], candidates: [], maxClarity: 0 };
+  }
+
+  let maxVal = -Infinity;
+  for (const peak of peaks) {
+    if (peak.value > maxVal) maxVal = peak.value;
+  }
+
+  const sorted = [...peaks]
+    .filter((p) => p.value >= minPeakValue)
+    .sort((a, b) => b.value - a.value);
+
+  const candidates: NsdfCandidate[] = [];
+  for (const peak of sorted) {
+    if (candidates.length >= maxCandidates) break;
+    const refined = parabolicPeak(nsdf, peak.index);
+    const period = refined.index > 0 ? refined.index : peak.index;
+    const hz = period > 0 ? sampleRate / period : 0;
+    if (hz < minHz || hz > maxHz) continue;
+    candidates.push({
+      hz,
+      clarity: Math.max(0, Math.min(1, refined.value)),
+      period,
+      peakIndex: peak.index,
+    });
+  }
+
+  return {
+    nsdf,
+    peaks,
+    candidates,
+    maxClarity: Math.max(0, Math.min(1, maxVal)),
+  };
+}
+
 function refineHarmonicPeak(
   peaks: readonly KeyPeak[],
   chosen: KeyPeak,
   maxTau: number,
 ): KeyPeak {
-  // If a weak-fundamental string locks onto T/2 or T/3, its defect (1 - nsdf)
-  // is noticeably larger than at the true period 2*tau or 3*tau where all
-  // harmonics align in phase.
   const chosenDefect = 1 - chosen.value;
   if (chosen.index < 8 || chosenDefect < 0.035) return chosen;
 

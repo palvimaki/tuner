@@ -7,6 +7,8 @@ function voicedFrame(hz: number, timestampMs: number) {
   return {
     hz,
     clarity: 0.95,
+    voiced: true,
+    status: "voiced" as const,
     rmsDb: -18,
     shortRmsDb: -18,
     slowRmsDb: -34,
@@ -18,10 +20,11 @@ function voicedFrame(hz: number, timestampMs: number) {
 }
 
 describe("same-note octave safeguards", () => {
-  it("acquires D2 cleanly in DADGAD", () => {
+  it("acquires D2 cleanly in DADGAD after confirmation frames", () => {
     const preset = guitarPresets.find((entry) => entry.id === "dadgad")!;
     const state = createInitialState(preset);
     applyAnalysisFrame(state, voicedFrame(73.416, 0), preset, 0);
+    applyAnalysisFrame(state, voicedFrame(73.416, 20), preset, 20);
     expect(state.activeStringId).toBe("D2");
   });
 
@@ -32,11 +35,13 @@ describe("same-note octave safeguards", () => {
     state.mode = "latched";
 
     for (let i = 0; i < 2; i += 1) {
-      applyAnalysisFrame(state, voicedFrame(146.832, 200 + i * 25), preset, 200 + i * 25);
+      applyAnalysisFrame(state, voicedFrame(146.832, 200 + i * 20), preset, 200 + i * 20);
       expect(state.activeStringId).toBe("D2");
+      // Pending switch must clear old string's live cents immediately.
+      expect(state.strings.D2.cents).toBeNull();
     }
 
-    applyAnalysisFrame(state, voicedFrame(146.832, 250), preset, 250);
+    applyAnalysisFrame(state, voicedFrame(146.832, 240), preset, 240);
     expect(state.activeStringId).toBe("D3");
   });
 
@@ -47,11 +52,12 @@ describe("same-note octave safeguards", () => {
     state.mode = "latched";
 
     for (let i = 0; i < 2; i += 1) {
-      applyAnalysisFrame(state, voicedFrame(293.665, 200 + i * 25), preset, 200 + i * 25);
+      applyAnalysisFrame(state, voicedFrame(293.665, 200 + i * 20), preset, 200 + i * 20);
       expect(state.activeStringId).toBe("D3");
+      expect(state.strings.D3.cents).toBeNull();
     }
 
-    applyAnalysisFrame(state, voicedFrame(293.665, 250), preset, 250);
+    applyAnalysisFrame(state, voicedFrame(293.665, 240), preset, 240);
     expect(state.activeStringId).toBe("D4");
   });
 });

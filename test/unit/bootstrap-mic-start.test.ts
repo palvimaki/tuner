@@ -148,9 +148,11 @@ function installModuleMocks(harness: Harness): void {
     instrumentRegistry: { guitar: instrument },
   }));
   vi.doMock("../../src/pwa/version", () => ({
-    loadVersionInfo: vi.fn(async () => ({ appVersion: "0.1.19", buildTime: "" })),
+    loadVersionInfo: vi.fn(async () => ({ appVersion: "0.2.0", buildTime: "" })),
     registerServiceWorker: vi.fn(async () => undefined),
     enableServiceWorkerAutoReload: vi.fn(() => undefined),
+    checkForServiceWorkerUpdate: vi.fn(async () => undefined),
+    queryControllerVersion: vi.fn(async () => null),
   }));
   vi.doMock("../../src/pwa/wake-lock", () => ({
     requestWakeLock: vi.fn(async () => undefined),

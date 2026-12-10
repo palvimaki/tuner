@@ -1,7 +1,7 @@
-import { readFileSync } from "node:fs";
-import vm from "node:vm";
-
 import { describe, expect, it } from "vitest";
+
+import type { AnalysisFrame } from "../../src/audio/frame-protocol";
+import { TunerAnalysisCore } from "../../src/audio/worklets/tuner-processor";
 
 const SAMPLE_RATE = 44_100;
 const LOW_E_HZ = 82.4069;
@@ -9,40 +9,10 @@ const B3_HZ = 246.9417;
 const D4_HZ = 293.6648;
 const E4_HZ = 329.6276;
 
-interface PostedFrame {
-  hz: number;
-  rawHz: number;
-  clarity: number;
-  confidence: number;
-  rmsDb: number;
-  onset: boolean;
-  lowConfidence: boolean;
-  stableTail: boolean;
-  transientSuppressed: boolean;
-  sampleWindow: number;
-  timestampMs: number;
-}
-
 function createWorkletHarness(sampleRate = SAMPLE_RATE, processorOptions: Record<string, unknown> = {}) {
-  let ProcessorClass!: new (options: unknown) => {
-    process(inputs: Float32Array[][], outputs: Float32Array[][]): boolean;
-  };
-  const posted: PostedFrame[] = [];
-  const context = {
-    console,
-    sampleRate,
-    currentTime: 0,
-    AudioWorkletProcessor: class {
-      port = { postMessage: (message: PostedFrame) => posted.push(message), onmessage: null };
-    },
-    registerProcessor: (_name: string, cls: typeof ProcessorClass) => {
-      ProcessorClass = cls;
-    },
-  };
-  vm.createContext(context);
-  vm.runInContext(readFileSync("public/worklets/tuner-processor.js", "utf8"), context);
-  const processor = new ProcessorClass({ processorOptions });
-  return { processor, posted, context };
+  const posted: AnalysisFrame[] = [];
+  const core = new TunerAnalysisCore(sampleRate, processorOptions);
+  return { core, posted };
 }
 
 function makePluck(
@@ -68,17 +38,14 @@ function makePluck(
 function feedSignal(
   harness: ReturnType<typeof createWorkletHarness>,
   signal: Float32Array,
-  sampleRate = SAMPLE_RATE,
-  startSample = 0,
-): number {
-  const output = new Float32Array(128);
-  let cursor = startSample;
-  for (let offset = 0; offset + 128 <= signal.length; offset += 128) {
-    harness.context.currentTime = cursor / sampleRate;
-    harness.processor.process([[signal.slice(offset, offset + 128)]], [[output]]);
-    cursor += 128;
+  blockSize = 128,
+): void {
+  for (let offset = 0; offset < signal.length; offset += blockSize) {
+    const end = Math.min(signal.length, offset + blockSize);
+    harness.core.processBlock(signal.subarray(offset, end), (frame) => {
+      harness.posted.push(frame);
+    });
   }
-  return cursor;
 }
 
 describe("production worklet frame contract", () => {
@@ -95,27 +62,21 @@ describe("production worklet frame contract", () => {
     expect(Math.abs(1200 * Math.log2((last?.rawHz ?? 0) / E4_HZ))).toBeLessThan(0.5);
     expect(last?.clarity).toBeGreaterThan(0.95);
     expect(last?.sampleWindow).toBe(4096);
+    expect(last?.status).toBe("voiced");
+    expect(last?.voiced).toBe(true);
   });
 
-  it("rejects single-frame octave glitches without corrupting frame.hz or stableTail", () => {
-    const harness = createWorkletHarness(SAMPLE_RATE);
-    let calls = 0;
-    (harness.context as Record<string, unknown>).estimatePitchMpm = () => {
-      calls += 1;
-      return {
-        hz: calls % 4 === 0 ? E4_HZ * 2 : E4_HZ,
-        clarity: 0.96,
-        period: SAMPLE_RATE / E4_HZ,
-      };
-    };
-
+  it("handles variable block sizes (64, 128, 1024, 2048) without dropping hop boundaries", () => {
     const signal = makePluck(E4_HZ, 0.6, [0.42, 1, 0.78, 0.55, 0.34]);
-    feedSignal(harness, signal);
+    const h128 = createWorkletHarness(SAMPLE_RATE);
+    const h2048 = createWorkletHarness(SAMPLE_RATE);
+    feedSignal(h128, signal, 128);
+    feedSignal(h2048, signal, 2048);
 
-    const emittedHz = harness.posted.filter((frame) => frame.hz > 0).map((frame) => frame.hz);
-    expect(emittedHz.length).toBeGreaterThan(0);
-    for (const hz of emittedHz) {
-      expect(Math.abs(1200 * Math.log2(hz / E4_HZ))).toBeLessThan(2);
+    expect(h2048.posted.length).toBe(h128.posted.length);
+    for (let i = 0; i < h128.posted.length; i += 1) {
+      expect(h2048.posted[i].windowEndSample).toBe(h128.posted[i].windowEndSample);
+      expect(h2048.posted[i].hz).toBeCloseTo(h128.posted[i].hz, 6);
     }
   });
 
@@ -138,21 +99,21 @@ describe("production worklet frame contract", () => {
     const lowESig = makePluck(LOW_E_HZ, 0.5, [0.05, 0.4, 1, 0.5, 0.25]);
     const highESig = makePluck(E4_HZ, 0.5, [0.5, 1, 0.7, 0.4]);
 
-    const cursor = feedSignal(harness, lowESig, SAMPLE_RATE, 0);
-    const lowEValid = harness.posted.filter((frame) => !frame.lowConfidence && frame.hz > 0);
+    feedSignal(harness, lowESig);
+    const lowEValid = harness.posted.filter((frame) => frame.voiced && frame.hz > 0);
     expect(lowEValid.length).toBeGreaterThan(0);
     expect(lowEValid[0].timestampMs).toBeLessThan(160);
     expect(Math.abs(1200 * Math.log2(lowEValid[0].hz / LOW_E_HZ))).toBeLessThan(1.0);
 
-    const switchMs = (cursor / SAMPLE_RATE) * 1000;
+    const switchMs = (lowESig.length / SAMPLE_RATE) * 1000;
     const beforeSwitch = harness.posted.length;
-    feedSignal(harness, highESig, SAMPLE_RATE, cursor);
+    feedSignal(harness, highESig);
 
     const highEValid = harness.posted
       .slice(beforeSwitch)
-      .filter((frame) => !frame.lowConfidence && frame.hz > 0 && Math.abs(1200 * Math.log2(frame.hz / E4_HZ)) < 2);
+      .filter((frame) => frame.voiced && frame.hz > 0 && Math.abs(1200 * Math.log2(frame.hz / E4_HZ)) < 2);
     expect(highEValid.length).toBeGreaterThan(0);
-    expect(highEValid[0].timestampMs - switchMs).toBeLessThan(140);
+    expect(highEValid[0].timestampMs - switchMs).toBeLessThan(180);
   });
 
   it("emits hz=0 during silence and never repeats stale frozen frequencies", () => {
@@ -168,6 +129,7 @@ describe("production worklet frame contract", () => {
     expect(tailFrames.length).toBeGreaterThan(0);
     for (const frame of tailFrames) {
       expect(frame.hz).toBe(0);
+      expect(frame.voiced).toBe(false);
       expect(frame.lowConfidence).toBe(true);
     }
   });

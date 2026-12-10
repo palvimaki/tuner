@@ -4,7 +4,6 @@ export interface InstrumentString {
   id: string;
   midi: number;
   hz: number;
-  // Optional, additive metadata. Existing consumers ignore these freely.
   targetHz?: number;
   displayLabel?: string;
   centOffset?: number;
@@ -15,6 +14,7 @@ export interface TuningPreset {
   id: string;
   name: string;
   strings: readonly InstrumentString[];
+  isChromatic?: boolean;
 }
 
 export interface AnalysisProfile {

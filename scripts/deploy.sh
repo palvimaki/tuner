@@ -54,26 +54,35 @@ fi
 
 # --delay-updates + --delete-delay: defer BOTH file renames and extraneous-file
 # deletions until the whole transfer completes, then apply them together at the
-# end. An interrupted rsync therefore leaves the previous tree fully intact —
+# end. An interrupted rsync therefore leaves the previous tree fully intact:
 # no half-mixed HTML/JS, and no old hashed asset deleted before its replacement
 # is live. (.well-known/ is preserved by RSYNC_EXCLUDES regardless.)
 rsync -az --delete --delay-updates --delete-delay "${RSYNC_EXCLUDES[@]}" dist/ "${DEPLOY_HOST}:${DEPLOY_PATH}"
 curl -fsS "${DEPLOY_URL}/" >/dev/null
+curl -fsS "${DEPLOY_URL}/app/" >/dev/null
 
 hashed_js_path="$(
   node --input-type=module -e '
     import { readFileSync } from "node:fs";
-    const manifest = JSON.parse(readFileSync("dist/.vite/manifest.json", "utf8"));
-    const file = Object.values(manifest)
-      .map((entry) => entry?.file)
-      .find((value) => typeof value === "string" && value.endsWith(".js"));
-    if (!file) process.exit(1);
-    process.stdout.write(`/${file}`);
+    const manifest = JSON.parse(readFileSync("dist/release-manifest.json", "utf8"));
+    if (!manifest.mainJs) process.exit(1);
+    process.stdout.write(manifest.mainJs);
+  '
+)"
+worklet_js_path="$(
+  node --input-type=module -e '
+    import { readFileSync } from "node:fs";
+    const manifest = JSON.parse(readFileSync("dist/release-manifest.json", "utf8"));
+    if (!manifest.worklet) process.exit(1);
+    process.stdout.write(manifest.worklet);
   '
 )"
 
 assert_content_type "${DEPLOY_URL}/sw.js" "javascript"
 assert_content_type "${DEPLOY_URL}${hashed_js_path}" "javascript"
+assert_content_type "${DEPLOY_URL}${worklet_js_path}" "javascript"
+assert_content_type "${DEPLOY_URL}/version.json" "json"
+assert_content_type "${DEPLOY_URL}/release-manifest.json" "json"
 assert_status "${DEPLOY_URL}/audio/guitar/E2.m4a" "404"
 assert_status "${DEPLOY_URL}/assets/does-not-exist.js" "404"
 assert_status "${DEPLOY_URL}/.env" "404"
